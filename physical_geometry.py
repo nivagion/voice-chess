@@ -121,19 +121,27 @@ def _segments(points: list[Point]) -> tuple[Segment, ...]:
     return result
 
 
-def plan_carried_path(source: Point, destination: Point) -> tuple[Segment, ...]:
+def plan_carried_path(
+    source: Point,
+    destination: Point,
+    *,
+    departure_y2: int | None = None,
+) -> tuple[Segment, ...]:
     """Plan a deterministic centre-to-centre route through clear lane lines.
 
     The first and last segments are half-square centre/lane transitions. Every
     intermediate segment lies on a lane, so it cannot pass through a square
     centre. At the physical outer edges the selected lane always points inward.
+    departure_y2 can select either adjacent lane when a nearby piece requires it.
     """
     if not source.is_square_center or not destination.is_square_center:
         raise ValueError("Carried paths must start and end at square centres")
     if source == destination:
         raise ValueError("Source and destination must differ")
 
-    source_y_lane = _inward_lane(source.y2, 0, 14, destination.y2)
+    source_y_lane = _inward_lane(source.y2, 0, 14, destination.y2) if departure_y2 is None else departure_y2
+    if abs(source_y_lane - source.y2) != 1:
+        raise ValueError("Departure lane must be adjacent to the source square")
     destination_y_lane = _inward_lane(destination.y2, 0, 14, source.y2)
     vertical_x_lane = _inward_lane(source.x2, 0, 22, destination.x2)
 

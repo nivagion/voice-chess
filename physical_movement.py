@@ -129,6 +129,83 @@ class ExecutionFailure(RuntimeError):
         return f"{self.message}; operation {self.operation_index + 1}, {segment}, last position {self.last_known_position.display()}"
 
 
+def _plan_castling_move(board: chess.Board, move: chess.Move) -> PhysicalMovePlan:
+    """Park the king above the rank while the rook travels below it."""
+    if board.chess960:
+        raise UnsupportedPhysicalMove("Chess960 castling is not physically implemented.")
+
+    king_source = board_square_center(chess.square_name(move.from_square))
+    king_target = board_square_center(chess.square_name(move.to_square))
+    rank = chess.square_rank(move.from_square) + 1
+    kingside = board.is_kingside_castling(move)
+    rook_source = board_square_center(f"{'h' if kingside else 'a'}{rank}")
+    rook_target = board_square_center(f"{'f' if kingside else 'd'}{rank}")
+
+    upper_y2 = king_source.y2 + 1
+    lower_y2 = king_source.y2 - 1
+    # Park above the border shared by the king's and rook's final squares.
+    king_park = Point((king_target.x2 + rook_target.x2) // 2, upper_y2)
+    king_upper_start = Point(king_source.x2, upper_y2)
+    king_upper_target = Point(king_target.x2, upper_y2)
+    rook_lower_start = Point(rook_source.x2, lower_y2)
+    rook_lower_target = Point(rook_target.x2, lower_y2)
+
+    return PhysicalMovePlan(move, (
+        PieceOperation(king_source, king_park, (
+            Segment(king_source, king_upper_start),
+            Segment(king_upper_start, king_park),
+        ), "park castling king"),
+        PieceOperation(rook_source, rook_target, (
+            Segment(rook_source, rook_lower_start),
+            Segment(rook_lower_start, rook_lower_target),
+            Segment(rook_lower_target, rook_target),
+        ), "move castling rook"),
+        PieceOperation(king_park, king_target, (
+            Segment(king_park, king_upper_target),
+            Segment(king_upper_target, king_target),
+        ), "finish castling king"),
+    ))
+
+
+def _plan_en_passant_move(
+    board: chess.Board,
+    move: chess.Move,
+    graveyard: GraveyardManager,
+) -> PhysicalMovePlan:
+    source = board_square_center(chess.square_name(move.from_square))
+    destination = board_square_center(chess.square_name(move.to_square))
+    captured_square = chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square))
+    captured_piece = board.piece_at(captured_square)
+    if captured_piece is None or captured_piece.piece_type != chess.PAWN or captured_piece.color == board.turn:
+        raise ValueError("En passant capture square has no opposing pawn")
+    captured_source = board_square_center(chess.square_name(captured_square))
+
+    forward = 1 if board.turn == chess.WHITE else -1
+    source_lane = Point(source.x2, source.y2 + forward)
+    crossing_x2 = (source.x2 + destination.x2) // 2
+    crossing_start = Point(crossing_x2, source_lane.y2)
+    crossing_end = Point(crossing_x2, destination.y2 + forward)
+    destination_lane = Point(destination.x2, crossing_end.y2)
+    # Enter from beyond the destination so the carried pawn stays clear of
+    # the captured pawn, which remains on the board until the next operation.
+    attacker = PieceOperation(source, destination, (
+        Segment(source, source_lane),
+        Segment(source_lane, crossing_start),
+        Segment(crossing_start, crossing_end),
+        Segment(crossing_end, destination_lane),
+        Segment(destination_lane, destination),
+    ), "move en passant pawn")
+
+    reservation = graveyard.reserve(captured_piece.color)
+    captured = PieceOperation(
+        captured_source,
+        reservation.point,
+        plan_carried_path(captured_source, reservation.point, departure_y2=captured_source.y2 - forward),
+        "remove en passant pawn",
+    )
+    return PhysicalMovePlan(move, (attacker, captured), captured_piece, reservation)
+
+
 def plan_physical_move(
     board: chess.Board,
     move: chess.Move,
@@ -137,9 +214,9 @@ def plan_physical_move(
     if move not in board.legal_moves:
         raise ValueError(f"Move is not legal in the current position: {move.uci()}")
     if board.is_castling(move):
-        raise UnsupportedPhysicalMove("Castling is recognized but physical execution is not implemented yet.")
+        return _plan_castling_move(board, move)
     if board.is_en_passant(move):
-        raise UnsupportedPhysicalMove("En passant is recognized but physical execution is not implemented yet.")
+        return _plan_en_passant_move(board, move, graveyard)
     if move.promotion is not None:
         raise UnsupportedPhysicalMove("Promotion is recognized but physical execution is not implemented yet.")
 
@@ -206,7 +283,7 @@ class PhysicalMoveExecutor:
                 self.hardware.magnet_off()
                 self.carriage.magnet_on = False
 
-                if operation_index == 0 and plan.graveyard_reservation is not None:
+                if plan.graveyard_reservation is not None and operation.destination == plan.graveyard_reservation.point:
                     graveyard.commit(plan.graveyard_reservation, plan.captured_piece)
                     deposited_capture = True
         except BaseException:

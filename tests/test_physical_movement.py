@@ -183,6 +183,81 @@ class PlanningAndExecutionTests(unittest.TestCase):
             board_square_center("c1"), board_square_center("f4"),
         ))
 
+    def test_en_passant_moves_attacker_before_captured_pawn(self):
+        cases = (
+            ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6", "d5", chess.BLACK, 1),
+            ("4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1", "e4d3", "d4", chess.WHITE, -1),
+        )
+        for fen, uci, captured_square, captured_color, forward in cases:
+            with self.subTest(uci=uci):
+                board = chess.Board(fen)
+                graveyard = GraveyardManager()
+                plan = plan_physical_move(board, chess.Move.from_uci(uci), graveyard)
+                attacker, captured = plan.operations
+                destination = board_square_center(uci[2:4])
+
+                self.assertEqual(attacker.description, "move en passant pawn")
+                self.assertEqual((attacker.source, attacker.destination), (
+                    board_square_center(uci[:2]), destination,
+                ))
+                self.assertEqual(attacker.carried_segments[-1].start,
+                                 Point(destination.x2, destination.y2 + forward))
+                self.assertEqual(captured.description, "remove en passant pawn")
+                self.assertEqual(captured.source, board_square_center(captured_square))
+                self.assertEqual(captured.destination, plan.graveyard_reservation.point)
+                self.assertEqual(captured.carried_segments[0].end.y2, captured.source.y2 - forward)
+                self.assertEqual(captured.carried_segments, plan_carried_path(
+                    captured.source, captured.destination, departure_y2=captured.source.y2 - forward,
+                ))
+                self.assertEqual(plan.captured_piece, chess.Piece(chess.PAWN, captured_color))
+                for segment in attacker.carried_segments:
+                    self.assertIn(segment.axis, ("horizontal", "vertical"))
+                    self.assertTrue(point_within_bounds(segment.start))
+                    self.assertTrue(point_within_bounds(segment.end))
+
+    def test_en_passant_execution_commits_pawn_and_graveyard(self):
+        cases = (
+            ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6", chess.D5, chess.D6, chess.WHITE, chess.BLACK),
+            ("4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1", "e4d3", chess.D4, chess.D3, chess.BLACK, chess.WHITE),
+        )
+        for fen, uci, captured_square, destination, attacker_color, captured_color in cases:
+            with self.subTest(uci=uci):
+                board = chess.Board(fen)
+                graveyard = GraveyardManager()
+                hardware = FakeHardwareDriver()
+                coordinator = PhysicalMoveCoordinator(PhysicalMoveExecutor(hardware), graveyard)
+                plan = coordinator.perform_move(board, chess.Move.from_uci(uci), FakeListener())
+                self.assertEqual(board.piece_at(destination), chess.Piece(chess.PAWN, attacker_color))
+                self.assertIsNone(board.piece_at(captured_square))
+                self.assertEqual(graveyard.occupied_points(captured_color), (plan.graveyard_reservation.point,))
+                self.assertEqual(sum(command.name == "magnet_on" for command in hardware.commands), 2)
+
+    def test_failed_en_passant_removal_keeps_board_uncommitted(self):
+        class FailSecondPickup(FakeHardwareDriver):
+            def __init__(self):
+                super().__init__()
+                self.pickups = 0
+
+            def magnet_on(self):
+                self.pickups += 1
+                if self.pickups == 2:
+                    raise RuntimeError("Second pickup failed")
+                super().magnet_on()
+
+        board = chess.Board("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1")
+        original_fen = board.fen()
+        graveyard = GraveyardManager()
+        hardware = FailSecondPickup()
+        listener = FakeListener()
+        coordinator = PhysicalMoveCoordinator(PhysicalMoveExecutor(hardware), graveyard)
+        with self.assertRaises(RuntimeError):
+            coordinator.perform_move(board, chess.Move.from_uci("e5d6"), listener)
+        self.assertEqual(board.fen(), original_fen)
+        self.assertTrue(listener.paused)
+        self.assertEqual(graveyard.occupied_points(chess.BLACK), ())
+        self.assertEqual(graveyard.reserve(chess.BLACK).point, graveyard_center(10, 0))
+        self.assertIn(HardwareCommand("magnet_off"), hardware.commands)
+
     def test_captured_colors_use_correct_graveyards(self):
         for color, expected_x2 in ((chess.WHITE, 2), (chess.BLACK, 20)):
             board, move = capture_board(color)
@@ -243,10 +318,87 @@ class PlanningAndExecutionTests(unittest.TestCase):
 
         self.assertEqual(delays, [MAGNET_PICKUP_SETTLE_TIME] * 2)
 
+    def test_castling_uses_separate_upper_and_lower_lanes(self):
+        board_fen = "r3k2r/8/8/8/8/8/8/R3K2R"
+        cases = (
+            ("w", "e1g1", "h1", "f1", Point(15, 1)),
+            ("w", "e1c1", "a1", "d1", Point(9, 1)),
+            ("b", "e8g8", "h8", "f8", Point(15, 15)),
+            ("b", "e8c8", "a8", "d8", Point(9, 15)),
+        )
+        for turn, uci, rook_from, rook_to, king_park in cases:
+            with self.subTest(uci=uci):
+                board = chess.Board(f"{board_fen} {turn} KQkq - 0 1")
+                move = chess.Move.from_uci(uci)
+                plan = plan_physical_move(board, move, GraveyardManager())
+                park, rook, finish = plan.operations
+                king_from = board_square_center(uci[:2])
+                king_to = board_square_center(uci[2:4])
+                lower_y2 = king_from.y2 - 1
+
+                self.assertEqual((park.description, rook.description, finish.description), (
+                    "park castling king", "move castling rook", "finish castling king",
+                ))
+                self.assertEqual((park.source, park.destination), (king_from, king_park))
+                self.assertEqual((rook.source, rook.destination), (
+                    board_square_center(rook_from), board_square_center(rook_to),
+                ))
+                self.assertEqual((finish.source, finish.destination), (king_park, king_to))
+                self.assertEqual(park.carried_segments, (
+                    Segment(king_from, Point(king_from.x2, king_park.y2)),
+                    Segment(Point(king_from.x2, king_park.y2), king_park),
+                ))
+                self.assertEqual(rook.carried_segments, (
+                    Segment(rook.source, Point(rook.source.x2, lower_y2)),
+                    Segment(Point(rook.source.x2, lower_y2), Point(rook.destination.x2, lower_y2)),
+                    Segment(Point(rook.destination.x2, lower_y2), rook.destination),
+                ))
+                self.assertEqual(finish.carried_segments, (
+                    Segment(king_park, Point(king_to.x2, king_park.y2)),
+                    Segment(Point(king_to.x2, king_park.y2), king_to),
+                ))
+                for operation in plan.operations:
+                    for segment in operation.carried_segments:
+                        self.assertIn(segment.axis, ("horizontal", "vertical"))
+                        self.assertTrue(point_within_bounds(segment.start))
+                        self.assertTrue(point_within_bounds(segment.end))
+
+    def test_castling_executes_three_pickups_and_commits_both_pieces(self):
+        cases = (
+            ("w", "e1g1", chess.G1, chess.F1, chess.WHITE),
+            ("w", "e1c1", chess.C1, chess.D1, chess.WHITE),
+            ("b", "e8g8", chess.G8, chess.F8, chess.BLACK),
+            ("b", "e8c8", chess.C8, chess.D8, chess.BLACK),
+        )
+        for turn, uci, king_square, rook_square, color in cases:
+            with self.subTest(uci=uci):
+                board = chess.Board(f"r3k2r/8/8/8/8/8/8/R3K2R {turn} KQkq - 0 1")
+                hardware = FakeHardwareDriver()
+                coordinator = PhysicalMoveCoordinator(PhysicalMoveExecutor(hardware), GraveyardManager())
+                coordinator.perform_move(board, chess.Move.from_uci(uci), FakeListener())
+                self.assertEqual(board.piece_at(king_square), chess.Piece(chess.KING, color))
+                self.assertEqual(board.piece_at(rook_square), chess.Piece(chess.ROOK, color))
+                self.assertEqual(sum(command.name == "magnet_on" for command in hardware.commands), 3)
+
+    def test_interrupted_castling_does_not_commit_chess_move(self):
+        board = chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1")
+        original_fen = board.fen()
+        hardware = FakeHardwareDriver(fail_at_command=11)  # During the rook leg.
+        listener = FakeListener()
+        coordinator = PhysicalMoveCoordinator(PhysicalMoveExecutor(hardware), GraveyardManager())
+        with self.assertRaises(Exception):
+            coordinator.perform_move(board, chess.Move.from_uci("e1g1"), listener)
+        self.assertEqual(board.fen(), original_fen)
+        self.assertTrue(listener.paused)
+        self.assertIn(HardwareCommand("magnet_off"), hardware.commands)
+
+    def test_chess960_castling_remains_unsupported(self):
+        board = chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", chess960=True)
+        with self.assertRaises(UnsupportedPhysicalMove):
+            plan_physical_move(board, chess.Move.from_uci("e1h1"), GraveyardManager())
+
     def test_special_moves_are_rejected_before_board_change(self):
         cases = [
-            (chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1"), "e1g1"),
-            (chess.Board("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1"), "e5d6"),
             (chess.Board("4k3/P7/8/8/8/8/8/4K3 w - - 0 1"), "a7a8q"),
         ]
         for board, uci in cases:

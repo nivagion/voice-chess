@@ -66,6 +66,38 @@ The implementation targets a Raspberry Pi connected to:
 
 BCM pin assignments, pulse timing, and calibration values live in `physical_config.py`. Pin assignments should be reviewed against the assembled electronics before running on hardware.
 
+## Raspberry Pi GPIO spajanje
+
+Brojevi u Python kodu koriste **BCM numeraciju**, dok upute za Raspberry Pi
+Touch Display 2 koriste **fizičke brojeve pinova** na 40-pinskom konektoru.
+
+| Funkcija | BCM GPIO | Fizički pin |
+| --- | ---: | ---: |
+| Motor 1 DIR | 20 | 38 |
+| Motor 1 STEP | 21 | 40 |
+| Motor 2 DIR | 23 | 16 |
+| Motor 2 STEP | 24 | 18 |
+| Elektromagnet | 17 | 11 |
+
+### Raspberry Pi Touch Display 2 (7 inča)
+
+- DSI plosnati kabel prenosi sliku i dodir.
+- Tvornički tropinski kabel za napajanje zaslona postavlja se preko fizičkih
+  pinova **2, 4 i 6**: crvena žica mora biti na fizičkom pinu **2 (5 V)**, a
+  crna na fizičkom pinu **6 (GND)**.
+- Fizički pinovi 2, 4 i 6 rezervirani su za konektor zaslona. Projekt ih ne
+  koristi za motore ili elektromagnet, pa nije potrebna promjena GPIO postavki.
+- Ako su na pinove 2, 4 ili 6 već spojene žice za napajanje drugih sklopova,
+  nemoj ih prebacivati na slobodan signalni GPIO. Napajanje treba razvesti preko
+  odgovarajuće 5 V/GND razvodne točke, uz provjeru ukupne struje i zajedničke
+  mase.
+- Prema trenutačnoj konfiguraciji projekta fizički pin **9** je slobodan GND i
+  može zamijeniti GND vod s fizičkog pina 6. Za 5 V vodove s pinova 2 ili 4 nema
+  trećeg 5 V pina na zaglavlju; upotrijebi odgovarajući razdjelnik, prolazni
+  konektor ili zasebnu 5 V razvodnu točku, nikada signalni GPIO pin.
+
+Prije bilo kakvog prespajanja potpuno isključi napajanje Raspberry Pija.
+
 ## Physical Movement System
 
 Board square centers and the graveyard columns are represented on a half-square coordinate grid. Odd coordinates form lanes between square centers. When carrying a piece, the planner moves from the source center into an adjacent lane, travels through the lane network, and enters the destination center only for placement. Magnet-off carriage travel uses a predictable horizontal-then-vertical route.
