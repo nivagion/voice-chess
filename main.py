@@ -230,6 +230,34 @@ class MatchScreen:
         self.moving = False
         self.status = self.MOVE_HINT
         self.restored = False
+        self.speech = ""
+        self.speech_final_until = 0
+        self.last_final_speech = ""
+
+    def update_speech(self, voice=None, *, final=None, paused=False):
+        if final is not None:
+            message = f"Prepoznato: {final}"
+            self.last_final_speech = message
+            self.speech_final_until = time.monotonic() + 3
+        else:
+            snapshot = voice.get_speech_nowait() if voice and hasattr(voice, "get_speech_nowait") else None
+            if snapshot is None and not paused:
+                return
+            partial, listener_paused = snapshot or ("", True)
+            if paused or listener_paused:
+                message = "Mikrofon pauziran"
+                if self.last_final_speech and time.monotonic() < self.speech_final_until:
+                    message += f" · {self.last_final_speech}"
+            elif partial:
+                message = f"Čujem: {partial}"
+            elif time.monotonic() < self.speech_final_until:
+                return
+            else:
+                message = "Slušam…"
+        if message != self.speech:
+            self.speech = message
+            self.render()
+
 
     def request(self, action, *, spoken=False):
         self.pending = action
@@ -282,12 +310,19 @@ class MatchScreen:
         self.draw(heading, status, buttons)
 
     def draw(self, heading, status, buttons=(), *, board=None):
+        viewer.set_speech(self.speech)
         viewer.set_controls(heading, buttons)
         viewer.set_status(status)
         viewer.render(board if board is not None else self.board)
 
     def manual_promotion(self, promotion, reverse):
         point = chess.square_name(promotion.square)
+        if promotion.location is not None:
+            location = promotion.location
+            if 4 <= location.x2 <= 18:
+                point = chess.square_name(chess.square(location.x2 // 2 - 2, location.y2 // 2))
+            else:
+                point = f"utoru groblja {location.display()}"
         color = "bijelu" if promotion.piece.color else "crnu"
         piece = {chess.QUEEN: "damu", chess.ROOK: "topa",
                  chess.BISHOP: "lovca", chess.KNIGHT: "skakača"}[promotion.piece.piece_type]
@@ -307,6 +342,7 @@ class MatchScreen:
             time.sleep(0.01)
 
     def finish(self, result, movement, failure):
+        self.update_speech(paused=True)
         print(result)
         action = None
 
@@ -317,6 +353,7 @@ class MatchScreen:
             return select
 
         def draw(status, buttons=()):
+            viewer.set_physical(movement.pieces, movement.active_operation, movement.uncertain_operation)
             self.draw(result, status, buttons, board=chess.Board() if self.restored else None)
 
         while True:
@@ -337,7 +374,8 @@ class MatchScreen:
                 return 0 if self.restored else 3
             action = None
             try:
-                movement.restore(pump=viewer.pump, status=draw, promote=self.manual_promotion)
+                movement.restore(pump=viewer.pump, status=draw, promote=self.manual_promotion,
+                                 refresh=lambda: draw(viewer._status_message))
             except Exception as exc:
                 print(f"[Physical] Restore failed: {exc}")
                 failure = str(exc)
@@ -351,11 +389,13 @@ def wait_for_voice_move(board, voice, screen=None):
         screen.pump()
         if screen.ending:
             break
+        screen.update_speech(voice)
         text = voice.get_text_nowait()
         if not text:
             time.sleep(0.01)
             continue
 
+        screen.update_speech(final=text)
         print(f"You said: {text}")
         if screen.pending:
             screen.handle_confirmation(text)
@@ -407,6 +447,8 @@ def play_match(board, human_color, voice, bot, movement, screen):
             if move is None:
                 break
         else:
+            voice.pause()
+            screen.update_speech(paused=True)
             screen.set_status("Računalo bira potez.")
             try:
                 move = bot.choose_move(board) if bot else random.choice(list(board.legal_moves))
@@ -415,16 +457,21 @@ def play_match(board, human_color, voice, bot, movement, screen):
                 bot = None
                 move = random.choice(list(board.legal_moves))
             screen.pump()
+            if screen.pending:
+                voice.resume()
             while screen.pending:
                 screen.pump()
+                screen.update_speech(voice)
                 text = voice.get_text_nowait()
                 if text and screen.pending:
+                    screen.update_speech(final=text)
                     screen.handle_confirmation(text)
                 time.sleep(0.01)
             if screen.ending:
                 break
 
         san = board.san(move)
+        screen.update_speech(paused=True)
         screen.moving = True
         try:
             movement.perform_move(board, move, voice, pump=screen.pump,

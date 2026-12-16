@@ -27,7 +27,7 @@ This is an active hardware prototype, not a finished consumer product.
 - Raspberry Pi GPIO driver for two stepper control channels and an electromagnet
 - Test double for safe development of the movement pipeline without physical hardware
 - Deterministic lane-based routes that carry pieces between, rather than across, occupied square centers
-- Captured-piece tracking by graveyard slot and end-of-match restoration along the executed paths
+- Captured-piece tracking by graveyard slot and direct end-of-match restoration from confirmed occupancy
 - Separate horizontal and vertical steps-per-square calibration
 - Safety behavior that pauses microphone input during movement and leaves it paused after a motion error
 
@@ -115,7 +115,13 @@ Each piece color has 16 deterministic graveyard positions outside the board. For
 
 The reservation is released if execution fails before the captured piece is deposited. En passant moves the attacking pawn before removing the captured pawn from its actual square. Castling parks the king, moves the rook through a separate lane, then finishes the king's move.
 
-After the magnet releases a piece, the game records the operation, including its source, destination, carried path, and the capture slot if used. Restoration reverses the order of completed operations and the direction of their paths. It updates the tracked positions and capture slots after each successful placement, then returns the empty carriage to its starting intersection. For promotion, the viewer asks the player to replace the pawn manually and to put that pawn back before reversing the promotion move.
+After the magnet releases a piece, the game records the operation and updates confirmed occupancy. **Pospremi figure** simulates a new plan from that occupancy, including both graveyards. Correctly placed pieces stay in place. Interchangeable pieces are assigned to initial squares by minimum corridor distance. Black pieces are completed first, with white blockers relocated as necessary, followed by white pieces. Cycles use a recorded empty temporary square or graveyard slot. This deterministic strategy favors ready destinations and short transfers, without claiming a globally optimal motion plan.
+
+Every carried segment is checked against occupied positions. The planner tries the existing calibrated route first, then searches the same half-square corridor network when blocked. Clearance assumes the combined radius of the carried piece and any stationary piece is at most **3.325 cm**, with 7 cm squares and 3.5 cm centre-to-lane spacing. This envelope has not been measured on the robot. Measure the widest pair of pieces, lateral wobble, overhang, outer-edge clearance and clearance around occupied graveyard slots before real operation.
+
+The viewer shows confirmed physical positions, both graveyards, the planned path and source/destination highlights. Positions change only after a successful release. A failed transfer preserves the last confirmed layout and marks the active transfer uncertain. Automatic continuation remains blocked until manual verification and recovery. No automatic fallback to the old reverse-history plan occurs. State remains in memory, so a restart requires manual restoration.
+
+Promotion identity follows each promoted piece, including captures into a graveyard. Before restoration, the viewer asks the operator to replace each promoted piece with its original pawn at its current location. Once complete, the executor verifies the initial layout and empty graveyards, then parks the empty carriage at its starting intersection.
 
 ## Calibration
 

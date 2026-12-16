@@ -16,7 +16,7 @@ HL_LAST = (246, 246, 105)
 PAD_LEFT   = 28  # brojevi rankova
 PAD_RIGHT  = 28  # brojevi rankova
 PAD_TOP    = 22  # bvoje fileova
-PAD_BOTTOM = 162
+PAD_BOTTOM = 250
 
 # Putanja do foldera sa slikama figura
 FIGURES_DIR = os.path.join(os.path.dirname(__file__), "figures")
@@ -28,9 +28,13 @@ _piece_cache = {}
 _screen = None
 _info_font = None
 _status_message = ""
+_speech_message = ""
 _heading = ""
 _buttons = ()
 _hitboxes = []
+_physical_pieces = None
+_active_operation = None
+_uncertain_operation = None
 
 # Mapiranje tipa figure na slovo iz imena PNG datoteka
 PIECE_LETTER = {
@@ -66,9 +70,12 @@ def init(width: int | None = None, height: int | None = None, caption="Voice Che
 
     pygame.display.init()
     pygame.font.init()
-    screen_height = pygame.display.Info().current_h
+    display = pygame.display.Info()
+    screen_height = display.current_h
     if screen_height and height is None:
-        TILE = min(TILE, max(48, (screen_height - BORDER * 2 - PAD_TOP - PAD_BOTTOM - 55) // 8))
+        TILE = min(TILE, max(24, (screen_height - BORDER * 2 - PAD_TOP - PAD_BOTTOM - 55) // 8))
+    if display.current_w and width is None:
+        TILE = min(TILE, max(24, (display.current_w - BORDER * 2 - PAD_LEFT - PAD_RIGHT) // 8))
     # izračunaj window size (ploča + border + padovi za oznake)
     board_size = TILE * 8
     w = board_size + BORDER*2 + PAD_LEFT + PAD_RIGHT
@@ -101,6 +108,37 @@ def set_status(message: str):
     """Set an application status line displayed on the next render."""
     global _status_message
     _status_message = message
+
+
+def set_physical(pieces=None, operation=None, uncertain=None):
+    global _physical_pieces, _active_operation, _uncertain_operation
+    _physical_pieces = None if pieces is None else pieces.copy()
+    _active_operation = operation
+    _uncertain_operation = uncertain
+
+
+def set_speech(message):
+    global _speech_message
+    _speech_message = message
+
+
+def wrapped_lines(text, font, width):
+    """Wrap even unusually long recognition tokens within the footer."""
+    lines = []
+    line = ""
+    for word in text.split():
+        if line and font.size(f"{line} {word}")[0] > width:
+            lines.append(line)
+            line = ""
+        for character in word:
+            if font.size(line + character)[0] > width:
+                lines.append(line)
+                line = ""
+            line += character
+        line += " "
+    if line:
+        lines.append(line.rstrip())
+    return lines
 
 
 def set_controls(heading="", buttons=()):
@@ -160,6 +198,11 @@ def render(board: chess.Board):
     origin_y = BORDER + PAD_TOP
 
     # Pozadina oko ploče
+    footer_lines = sum(len(wrapped_lines(text, _info_font, _screen.get_width() - origin_x * 2))
+                       for text in (_heading, _speech_message, _status_message))
+    required_height = origin_y + board_size + 25 + footer_lines * 20 + 76
+    if required_height > _screen.get_height():
+        pygame.display.set_mode((_screen.get_width(), required_height))
     _screen.fill((230, 230, 230))
 
     # Iscrtavanje polja (svijetlo/tamno)
@@ -170,7 +213,7 @@ def render(board: chess.Board):
             pygame.draw.rect(_screen, color, rect)
 
     # Isticanje zadnjeg poteza (iz polja i u polje)
-    if board.move_stack:
+    if board.move_stack and _physical_pieces is None:
         last = board.peek()
         for sq in (last.from_square, last.to_square):
             r, c = square_to_rc(sq)
@@ -178,6 +221,12 @@ def render(board: chess.Board):
             s = pygame.Surface((TILE, TILE), pygame.SRCALPHA)
             s.fill((*HL_LAST, 60))
             _screen.blit(s, rect.topleft)
+
+    if _physical_pieces is not None:
+        board = chess.Board(None)
+        for point, piece in _physical_pieces.items():
+            if 4 <= point.x2 <= 18 and 0 <= point.y2 <= 14:
+                board.set_piece_at(chess.square(point.x2 // 2 - 2, point.y2 // 2), piece)
 
     # Crtanje figura
     for sq in chess.SQUARES:
@@ -187,6 +236,41 @@ def render(board: chess.Board):
         r, c = square_to_rc(sq)
         img = get_piece_image(piece)
         _screen.blit(img, (origin_x + c*TILE, origin_y + r*TILE))
+
+    if _physical_pieces is not None:
+        def physical_pixel(point):
+            if point.x2 < 4:
+                x = 8 + point.x2 * 8
+            elif point.x2 > 18:
+                x = origin_x + board_size + 8 + (point.x2 - 18) * 8
+            else:
+                x = origin_x + (point.x2 - 3) * TILE / 2
+            y = origin_y + (15 - point.y2) * TILE / 2
+            return round(x), round(y)
+
+        from physical_geometry import graveyard_center
+        for column in (0, 1, 10, 11):
+            for rank in range(8):
+                center = physical_pixel(graveyard_center(column, rank))
+                pygame.draw.rect(_screen, (195, 195, 195), (center[0]-8, center[1]-14, 16, 28), 1)
+        for point, piece in _physical_pieces.items():
+            if point.x2 < 4 or point.x2 > 18:
+                center = physical_pixel(point)
+                image = pygame.transform.smoothscale(get_piece_image(piece), (15, 25))
+                pygame.draw.rect(_screen, (195, 195, 195), (center[0]-8, center[1]-14, 16, 28), 1)
+                _screen.blit(image, image.get_rect(center=center))
+        for label, x in (("W", 14), ("B", _screen.get_width() - 29)):
+            _screen.blit(_info_font.render(label, True, (30, 30, 30)), (x, 12))
+        operation = _uncertain_operation or _active_operation
+        if operation:
+            color = (195, 35, 40) if _uncertain_operation else (25, 115, 205)
+            for segment in operation.carried_segments:
+                pygame.draw.line(_screen, color, physical_pixel(segment.start), physical_pixel(segment.end), 3)
+            for point in (operation.source, operation.destination):
+                pygame.draw.circle(_screen, color, physical_pixel(point), max(10, TILE // 3), 3)
+            if _uncertain_operation:
+                center = physical_pixel(operation.source)
+                _screen.blit(_info_font.render("?", True, color), center)
 
     # Oznake fileova (a-h) dolje i gore
     files = "abcdefgh"
@@ -213,23 +297,21 @@ def render(board: chess.Board):
         _screen.blit(t, rect_r)
 
     y = origin_y + board_size + 25
-    if _heading:
-        heading = _info_font.render(_heading, True, (10, 10, 10))
-        _screen.blit(heading, (origin_x, y))
-        y += 22
-
-    msg = _status_message or f"Turn: {'White' if board.turn == chess.WHITE else 'Black'}"
     available_width = _screen.get_width() - origin_x * 2
-    line = ""
-    for word in msg.split():
-        candidate = f"{line} {word}".strip()
-        if line and _info_font.size(candidate)[0] > available_width:
-            _screen.blit(_info_font.render(line, True, (30, 30, 30)), (origin_x, y))
-            y += 19
-            line = word
-        else:
-            line = candidate
-    _screen.blit(_info_font.render(line, True, (30, 30, 30)), (origin_x, y))
+    if _heading:
+        for line in wrapped_lines(_heading, _info_font, available_width):
+            _screen.blit(_info_font.render(line, True, (10, 10, 10)), (origin_x, y))
+            y += 20
+
+    # Speech and movement status occupy separate wrapped blocks.
+    for message, color in (
+        (_speech_message, (25, 65, 110)),
+        (_status_message or f"Turn: {'White' if board.turn == chess.WHITE else 'Black'}", (30, 30, 30)),
+    ):
+        for line in wrapped_lines(message, _info_font, available_width):
+            _screen.blit(_info_font.render(line, True, color), (origin_x, y))
+            y += 20
+        y += 6
 
     _hitboxes.clear()
     x = origin_x
@@ -257,3 +339,5 @@ def close():
     _hitboxes.clear()
     set_controls()
     set_status("")
+    set_speech("")
+    set_physical()

@@ -45,6 +45,8 @@ class AlwaysOnVoiceListener:
         self._thread: Optional[threading.Thread] = None
         self._stream: Optional[sd.RawInputStream] = None
         self._rec_lock = threading.Lock()
+        self._speech_lock = threading.Lock()
+        self._speech = ("", True)
 
         self._rec = self._make_recognizer()
 
@@ -84,6 +86,7 @@ class AlwaysOnVoiceListener:
         self._stream.start()
         self._stop.clear()
         self._paused.clear()
+        self._set_partial("", paused=False)
         self._thread = threading.Thread(target=self._proc_loop, daemon=True)
         self._thread.start()
         if self.verbose:
@@ -92,6 +95,7 @@ class AlwaysOnVoiceListener:
     def stop(self) -> None:
         # Zaustavlja pozadinski thread i audio stream
         self._stop.set()
+        self._set_partial("", paused=True)
         if self._thread:
             self._thread.join(timeout=1.0)
         if self._stream:
@@ -110,6 +114,7 @@ class AlwaysOnVoiceListener:
     def pause(self) -> None:
         """Stop accepting audio and discard speech queued before movement."""
         self._paused.set()
+        self._set_partial("", paused=True)
         if self._stream:
             self._stream.stop()
         # Wait for any in-flight recognition call before clearing its data.
@@ -127,10 +132,24 @@ class AlwaysOnVoiceListener:
         with self._rec_lock:
             self._rec = self._make_recognizer()
         self._paused.clear()
+        self._set_partial("", paused=False)
         if self._stream:
             self._stream.start()
         if self.verbose:
             print("[Voice] Mic resumed.")
+
+    def _set_partial(self, text, *, paused=False):
+        with self._speech_lock:
+            self._speech = (text, paused)
+
+    def get_speech_nowait(self):
+        """Return (raw partial, paused), or None if publication is in progress."""
+        if not self._speech_lock.acquire(blocking=False):
+            return None
+        try:
+            return self._speech
+        finally:
+            self._speech_lock.release()
 
     def get_text_nowait(self) -> Optional[str]:
         # Ne-blokirajuće dohvaćanje sljedeće prepoznate fraze (ili None ako nema ništa)
@@ -162,6 +181,7 @@ class AlwaysOnVoiceListener:
             if accepted:
                 # Kad je prepoznata cijela fraza, Result() vraća konačan tekst
                 j = json.loads(result)
+                self._set_partial("", paused=self._paused.is_set())
                 text = j.get("text", "").strip()
                 if text and not self._paused.is_set():
                     if self.verbose:
@@ -171,6 +191,9 @@ class AlwaysOnVoiceListener:
                 # Inače koristimo PartialResult za djelomične (trenutno slušane) fraze
                 pj = json.loads(result)
                 partial = pj.get("partial", "").strip()
+                with self._speech_lock:
+                    if not self._paused.is_set() and not self._stop.is_set():
+                        self._speech = (partial, False)
                 now = time.time()
                 if self.verbose and partial and now - last_partial_print > 0.8:
                     print(f"[hearing] {partial}")

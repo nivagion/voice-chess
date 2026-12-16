@@ -86,6 +86,16 @@ class GraveyardManager:
     def occupied_points(self, color: chess.Color) -> tuple[Point, ...]:
         return tuple(point for point, piece in self._occupied[color].items() if piece is not None)
 
+    def pieces(self):
+        return {point: piece for slots in self._occupied.values()
+                for point, piece in slots.items() if piece is not None}
+
+    def update_slot(self, point: Point, piece: chess.Piece | None) -> None:
+        for slots in self._occupied.values():
+            if point in slots:
+                slots[point] = piece
+                return
+
     def remove(self, reservation: GraveyardReservation) -> None:
         self._occupied[reservation.color][reservation.point] = None
 
@@ -115,6 +125,7 @@ class CompletedOperation:
 class ManualPromotion:
     square: chess.Square
     piece: chess.Piece
+    location: Point | None = None
 
 
 @dataclass(frozen=True)
@@ -352,6 +363,11 @@ class PhysicalMoveCoordinator:
         self.history: list[CompletedOperation | ManualPromotion] = []
         self._move_start = None
         self._worker = None
+        self.promoted_points = set()
+        self.restore_plan = ()
+        self.temporary_points = ()
+        self.active_operation = None
+        self.uncertain_operation = None
         if initial_board is not None:
             self._record_initial_board(initial_board)
 
@@ -387,6 +403,9 @@ class PhysicalMoveCoordinator:
 
     def _move_piece(self, operation: PieceOperation) -> None:
         self.pieces[operation.destination] = self.pieces.pop(operation.source)
+        if operation.source in self.promoted_points:
+            self.promoted_points.remove(operation.source)
+            self.promoted_points.add(operation.destination)
 
     def _record_completed(self, completed: CompletedOperation) -> None:
         self._move_piece(completed.operation)
@@ -422,6 +441,7 @@ class PhysicalMoveCoordinator:
                 promote(promotion, False)
                 self.pieces[board_square_center(chess.square_name(promotion.square))] = promotion.piece
                 self.history.append(promotion)
+                self.promoted_points.add(board_square_center(chess.square_name(promotion.square)))
         except UnsupportedPhysicalMove:
             self.state = MovementState.LISTENING
             raise
@@ -440,32 +460,58 @@ class PhysicalMoveCoordinator:
         listener.resume()
         return plan
 
-    def restore(self, *, pump, status, promote=None) -> None:
+    def restore(self, *, pump, status, promote=None, refresh=lambda: None) -> None:
+        from physical_restore import plan_restore
+
         if self.state is MovementState.ERROR or not self.executor.carriage.position_known:
             raise RuntimeError("Verify the physical board and carriage before moving again")
-        self.state = MovementState.MOVING
-        total = len(self.history)
+        self.state = MovementState.PLANNING
+        self._move_start = None
         try:
-            while self.history:
-                number = total - len(self.history) + 1
-                entry = self.history[-1]
-                if isinstance(entry, ManualPromotion):
-                    promote(entry, True)
-                    self.pieces[board_square_center(chess.square_name(entry.square))] = chess.Piece(
-                        chess.PAWN, entry.piece.color,
-                    )
-                else:
-                    reverse = entry.operation.reversed()
-                    route = f"{reverse.source.display()} → {reverse.destination.display()}"
-                    status(f"Pospremanje {number}/{total}   {route}")
-                    try:
-                        self._run_hardware(lambda: self.executor.execute_operation(reverse, number - 1), pump)
-                    except Exception as exc:
-                        raise RuntimeError(f"Pospremanje {number}/{total} {route}. {exc}") from exc
-                    self._move_piece(reverse)
-                    if entry.graveyard_slot is not None:
-                        self.graveyard.remove(entry.graveyard_slot)
-                self.history.pop()
+            tracked_graveyard = self.graveyard.pieces()
+            physical_graveyard = {point: piece for point, piece in self.pieces.items()
+                                  if point.x2 < 4 or point.x2 > 18}
+            if tracked_graveyard != physical_graveyard:
+                raise RuntimeError("Graveyard tracking differs from confirmed physical occupancy")
+            # Promoted pieces retain their identity as they move or are captured.
+            normalized = self.pieces.copy()
+            for point in sorted(self.promoted_points):
+                piece = normalized[point]
+                normalized[point] = chess.Piece(chess.PAWN, piece.color)
+            self.restore_plan, self.temporary_points = plan_restore(normalized, self.initial_pieces)
+            for point in sorted(self.promoted_points):
+                piece = self.pieces[point]
+                if promote is None:
+                    raise RuntimeError("Potrebna je potvrda ručnog povrata promovirane figure u pješaka")
+                square = chess.square(point.x2 // 2 - 2, point.y2 // 2) if 4 <= point.x2 <= 18 else chess.A1
+                promote(ManualPromotion(square, piece, point), True)
+                self.pieces[point] = normalized[point]
+                self.graveyard.update_slot(point, normalized[point])
+                self.promoted_points.remove(point)
+                refresh()
+            self.state = MovementState.MOVING
+            total = len(self.restore_plan)
+            for index, operation in enumerate(self.restore_plan):
+                self.active_operation = operation
+                source = operation.source
+                target = operation.destination
+                def label(point):
+                    if 4 <= point.x2 <= 18 and 0 <= point.y2 <= 14:
+                        return chess.square_name(chess.square(point.x2 // 2 - 2, point.y2 // 2))
+                    return f"groblje {point.display()}"
+                status(f"Pospremanje {index + 1}/{total} · {operation.description} · {label(source)} -> {label(target)}")
+                refresh()
+                try:
+                    self._run_hardware(lambda: self.executor.execute_operation(operation, index), pump)
+                except Exception as exc:
+                    raise RuntimeError(f"Pospremanje {index + 1}/{total} · {operation.description}. {exc}") from exc
+                self._move_piece(operation)
+                for color in chess.COLORS:
+                    if source in self.graveyard.occupied_points(color):
+                        self.graveyard.remove(GraveyardReservation(color, source))
+                self.graveyard.update_slot(target, self.pieces[target])
+                self.active_operation = None
+                refresh()
             if self.pieces != self.initial_pieces or any(self.graveyard.occupied_points(color) for color in chess.COLORS):
                 raise RuntimeError("Restored positions do not match the starting layout")
             status("Vraćanje nosača na sjecište d4/e4/d5/e5.")
@@ -473,7 +519,10 @@ class PhysicalMoveCoordinator:
         except Exception as exc:
             self.state = MovementState.ERROR
             self.last_error = exc
+            self.uncertain_operation = self.active_operation
+            refresh()
             raise
+        self.history.clear()
         self.state = MovementState.MOVE_COMPLETE
 
     def acknowledge_error_after_manual_recovery(self, listener: PausableListener) -> None:

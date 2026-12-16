@@ -168,13 +168,17 @@ class MatchFlowTests(unittest.TestCase):
 
                 with patch.object(executor, "execute_operation", side_effect=record):
                     movement.restore(pump=lambda: None, status=lambda _message: None)
-                for entry, reverse in zip(reversed(history), restored_paths, strict=True):
-                    self.assertEqual((reverse.source, reverse.destination),
-                                     (entry.operation.destination, entry.operation.source))
-                    self.assertEqual(reverse.carried_segments, tuple(
-                        Segment(segment.end, segment.start)
-                        for segment in reversed(entry.operation.carried_segments)
-                    ))
+                from physical_restore import path_clear
+                layout = movement.initial_pieces.copy()
+                # Replay the original completed operations to build final occupancy.
+                for entry in history:
+                    operation = entry.operation
+                    layout[operation.destination] = layout.pop(operation.source)
+                for operation in restored_paths:
+                    self.assertNotIn(operation.destination, layout)
+                    self.assertTrue(path_clear(operation.carried_segments, layout, operation.source))
+                    layout[operation.destination] = layout.pop(operation.source)
+                self.assertEqual(layout, movement.initial_pieces)
                 self.assertEqual(movement.pieces, movement.initial_pieces)
                 self.assertEqual(executor.carriage.position, START_POSITION)
                 self.assertEqual([slots.occupied_points(color) for color in chess.COLORS], [(), ()])
@@ -236,8 +240,8 @@ class MatchFlowTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Pospremanje 2/2"):
                 movement.restore(pump=lambda: None, status=lambda _message: None)
         self.assertIs(movement.state, MovementState.ERROR)
-        self.assertEqual(len(movement.history), 1)
-        self.assertEqual(self.slots.occupied_points(chess.BLACK), (movement.history[0].graveyard_slot.point,))
+        self.assertIsNotNone(movement.uncertain_operation)
+        self.assertTrue(movement.history)
         self.assertFalse(self.hardware.magnet_is_on)
 
     def test_manual_promotion_is_reversed_before_pawn_motion(self):
