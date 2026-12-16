@@ -10,7 +10,7 @@ import viewer
 from always_on_voice import AlwaysOnVoiceListener
 
 from bot_engine import StockfishBot, StockfishBotConfig, find_stockfish_path, difficulty_to_elo, print_difficulty_table
-from physical_hardware import FakeHardwareDriver, GpioHardwareDriver
+from physical_hardware import FakeHardwareDriver, GpioHardwareDriver, install_exit_signal_handlers
 from physical_movement import (
     GraveyardManager,
     PhysicalMoveCoordinator,
@@ -452,6 +452,10 @@ def main():
                 viewer.render(board)
     finally:
         try:
+            hardware.close()
+        except Exception as exc:
+            print(f"WARNING: Physical hardware cleanup failed: {exc}")
+        try:
             voice.stop()
         except Exception:
             pass
@@ -460,13 +464,10 @@ def main():
                 bot.close()
         except Exception:
             pass
-        try:
-            hardware.close()
-        except Exception as exc:
-            print(f"WARNING: Physical hardware cleanup failed: {exc}")
 
 
 if __name__ == "__main__":
+    install_exit_signal_handlers()
     try:
         main()
     except KeyboardInterrupt:

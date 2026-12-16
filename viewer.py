@@ -87,7 +87,7 @@ def pump():
             pygame.quit()
             _screen = None
             _enabled = False
-            return
+            raise SystemExit(0)
 
 def set_status(message: str):
     """Set an application status line displayed on the next render."""

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import signal
+import threading
 from dataclasses import dataclass
 from time import sleep
 from typing import Protocol
@@ -31,12 +33,30 @@ class HardwareError(RuntimeError):
 
 def force_gpio_output_low_with_pinctrl() -> None:
     """Keep motor and magnet pins output-low after gpiozero releases them."""
-    pins = [DIR1_PIN, STEP1_PIN, DIR2_PIN, STEP2_PIN, MAGNET_PIN]
+    pins = [MAGNET_PIN, STEP1_PIN, STEP2_PIN, DIR1_PIN, DIR2_PIN]
+    errors = []
     for pin in pins:
-        subprocess.run(
-            ["pinctrl", "set", str(pin), "op", "dl"],
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["pinctrl", "set", str(pin), "op", "dl", "pd"],
+                check=True, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"GPIO {pin}: {exc}")
+    if errors:
+        raise HardwareError("GPIO reset failed: " + "; ".join(errors))
+
+
+def install_exit_signal_handlers() -> None:
+    """Turn terminal closure/termination into an orderly Python exit."""
+    def stop(signum, _frame):
+        # A second signal must not interrupt the cleanup triggered by the first.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
 
 
 class HardwareDriver(Protocol):
@@ -86,6 +106,9 @@ class GpioHardwareDriver:
     """gpiozero driver. GPIO is initialized only when this class is constructed."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._closed = False
+        self._stopping = threading.Event()
         try:
             from gpiozero import OutputDevice
         except ImportError as exc:
@@ -105,19 +128,16 @@ class GpioHardwareDriver:
             devices.append(self._magnet)
         except BaseException:
             for device in reversed(devices):
-                try:
-                    device.off()
-                    device.close()
-                except Exception:
-                    pass
-            if devices:
-                try:
-                    force_gpio_output_low_with_pinctrl()
-                except Exception:
-                    pass
+                for action in (device.off, device.close):
+                    try:
+                        action()
+                    except Exception:
+                        pass
+            try:
+                force_gpio_output_low_with_pinctrl()
+            except Exception as exc:
+                raise HardwareError("GPIO initialization and cleanup failed") from exc
             raise
-        self._closed = False
-
     def _set_direction(self, segment: Segment) -> None:
         if segment.axis == "vertical" and segment.end.y2 > segment.start.y2:
             self._dir2.on()
@@ -133,12 +153,20 @@ class GpioHardwareDriver:
             self._dir1.on()
 
     def move(self, segment: Segment) -> None:
+        with self._lock:
+            self._move(segment)
+
+    def _move(self, segment: Segment) -> None:
+        if self._stopping.is_set():
+            raise HardwareError("Hardware is shutting down")
         step_count = segment_motor_steps(segment)
         if step_count <= 0:
             raise HardwareError(f"Movement has no calibrated steps: {segment}")
         self._set_direction(segment)
         try:
             for _ in range(step_count):
+                if self._stopping.is_set():
+                    raise HardwareError("Hardware is shutting down")
                 self._step1.on()
                 self._step2.on()
                 sleep(STEP_HIGH_TIME)
@@ -152,30 +180,33 @@ class GpioHardwareDriver:
         sleep(MOVE_SETTLE_TIME)
 
     def magnet_on(self) -> None:
-        self._magnet.on()
+        with self._lock:
+            if self._stopping.is_set():
+                raise HardwareError("Hardware is shutting down")
+            self._magnet.on()
 
     def magnet_off(self) -> None:
-        self._magnet.off()
+        with self._lock:
+            if not self._closed:
+                self._magnet.off()
 
     def close(self) -> None:
+        self._stopping.set()
+        with self._lock:
+            self._close()
+
+    def _close(self) -> None:
         if self._closed:
             return
 
         close_error = None
         try:
-            self._step1.off()
-            self._step2.off()
-            self._magnet.off()
-            sleep(0.02)
-
-            self._dir1.value = DIR1_START_STATE
-            self._step1.value = STEP1_START_STATE
-            self._dir2.value = DIR2_START_STATE
-            self._step2.value = STEP2_START_STATE
-            self._magnet.value = MAGNET_START_STATE
-            sleep(0.05)
-        except Exception as exc:
-            close_error = exc
+            for device in (self._magnet, self._step1, self._step2, self._dir1, self._dir2):
+                try:
+                    device.off()
+                except Exception as exc:
+                    if close_error is None:
+                        close_error = exc
         finally:
             for device in (
                 self._step1,

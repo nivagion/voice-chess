@@ -197,6 +197,20 @@ Before a game, use **Magnet Calibration and Testing** to position the magnet
 at the intersection of **d4/e4/d5/e5**, then exit and select **Play Chess**.
 The game assumes this starting position; there is no automatic homing.
 
+The menu starts each program through `run_hardware_program.py`. It waits for
+the program process to exit before driving BCM 17, 21, 24, 20, and 23 low with
+pull-downs enabled. Closing the chessboard window exits the game instead of
+leaving it running in the background. Terminal closure, Ctrl+C, and SIGTERM request shutdown;
+an unresponsive child is killed after five seconds before GPIO is reset.
+Cleanup attempts every pin and reports failures instead of silently ignoring
+them. Fake-hardware chess skips the supervisor's GPIO reset.
+
+Software cleanup cannot guarantee pin levels after SIGKILL of the supervisor,
+an OS crash, power loss, or GPIO-command failures. External pull-downs on the
+motor-driver inputs and magnet switching input are required for an electrical
+fail-safe when GPIO is released or the Pi is unavailable. Verify these on the
+assembled circuit; software changes do not replace them.
+
 For hardware-free development, explicitly select the fake driver:
 
 ```bash

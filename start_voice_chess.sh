@@ -20,7 +20,7 @@ else
     exit 1
 fi
 
-"$python_bin" -u "$program"
+"$python_bin" -u "$project_dir/run_hardware_program.py" "$program"
 game_status=$?
 if [[ "$game_status" -ne 0 ]]; then
     printf '\nProgram finished with exit code %s.\n' "$game_status"
