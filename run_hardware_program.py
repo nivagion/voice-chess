@@ -10,7 +10,7 @@ import time
 from physical_hardware import force_gpio_output_low_with_pinctrl
 
 
-def run_program(program):
+def run_program(program, *arguments, lock_fd=None):
     stop_signal = None
 
     def request_stop(signum, _frame):
@@ -22,7 +22,10 @@ def run_program(program):
     child = None
     result = 1
     try:
-        child = subprocess.Popen([sys.executable, "-u", str(program)])
+        options = {}
+        if lock_fd is not None:
+            options = {"pass_fds": (lock_fd,), "env": os.environ | {"VOICE_CHESS_LOCK_FD": str(lock_fd)}}
+        child = subprocess.Popen([sys.executable, "-u", str(program), *arguments], **options)
         deadline = None
         while child.poll() is None:
             if stop_signal is not None and deadline is None:
@@ -49,8 +52,7 @@ def run_program(program):
             if child is not None and child.poll() is None:
                 child.kill()
                 child.wait()
-            fake_chess = Path(program).name == "main.py" and os.getenv("VOICE_CHESS_FAKE_HARDWARE") == "1"
-            if not fake_chess:
+            if os.getenv("VOICE_CHESS_FAKE_HARDWARE") != "1":
                 try:
                     force_gpio_output_low_with_pinctrl()
                 except Exception as exc:
@@ -62,5 +64,38 @@ def run_program(program):
     return result if result >= 0 else 128 - result
 
 
+def run_exclusive(program, *arguments):
+    """Keep the per-user board lock until the child and GPIO cleanup finish."""
+    if os.name == "nt":
+        return run_program(program, *arguments, lock_fd=None)
+    import fcntl
+
+    path = Path("/tmp") / f"voice-chess-gpio-{os.getuid()}.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Chess or calibration is already using the board.", file=sys.stderr)
+            return 4
+        # The child inherits the lock if the supervisor unexpectedly dies.
+        return run_program(program, *arguments, lock_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def run_entrypoint(program, main):
+    """Route manually launched hardware programs through the same supervisor."""
+    from physical_hardware import install_exit_signal_handlers
+
+    if os.name != "nt":
+        try:
+            os.fstat(int(os.environ["VOICE_CHESS_LOCK_FD"]))
+        except (KeyError, ValueError, OSError):
+            return run_exclusive(Path(program).resolve(), *sys.argv[1:])
+        install_exit_signal_handlers()
+    return main()
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_program(sys.argv[1]))
+    raise SystemExit(run_exclusive(sys.argv[1], *sys.argv[2:]))

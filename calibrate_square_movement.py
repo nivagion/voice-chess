@@ -1,8 +1,11 @@
 from gpiozero import OutputDevice
 from time import sleep
 from evdev import InputDevice, ecodes, list_devices
+import os
 import select
 import subprocess
+
+from run_hardware_program import run_entrypoint
 
 from physical_config import (
     DIR1_PIN,
@@ -371,10 +374,17 @@ def main():
                 break
 
 
-if __name__ == "__main__":
+def run_calibration():
+    if os.getenv("VOICE_CHESS_FAKE_HARDWARE") == "1":
+        print("Square calibration requires real hardware. Use --calibrate for the simulated jog window.")
+        return 2
     try:
         main()
     except KeyboardInterrupt:
         print("\nCtrl+C detected.")
     finally:
         cleanup_gpio()
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_entrypoint(__file__, run_calibration))

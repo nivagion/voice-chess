@@ -86,6 +86,9 @@ class GraveyardManager:
     def occupied_points(self, color: chess.Color) -> tuple[Point, ...]:
         return tuple(point for point, piece in self._occupied[color].items() if piece is not None)
 
+    def remove(self, reservation: GraveyardReservation) -> None:
+        self._occupied[reservation.color][reservation.point] = None
+
 
 @dataclass(frozen=True)
 class PieceOperation:
@@ -93,6 +96,25 @@ class PieceOperation:
     destination: Point
     carried_segments: tuple[Segment, ...]
     description: str
+
+    def reversed(self) -> PieceOperation:
+        return PieceOperation(
+            self.destination, self.source,
+            tuple(Segment(segment.end, segment.start) for segment in reversed(self.carried_segments)),
+            self.description,
+        )
+
+
+@dataclass(frozen=True)
+class CompletedOperation:
+    operation: PieceOperation
+    graveyard_slot: GraveyardReservation | None
+
+
+@dataclass(frozen=True)
+class ManualPromotion:
+    square: chess.Square
+    piece: chess.Piece
 
 
 @dataclass(frozen=True)
@@ -125,8 +147,8 @@ class ExecutionFailure(RuntimeError):
     position_known: bool
 
     def __str__(self) -> str:
-        segment = "before carried path" if self.segment_index is None else f"at segment {self.segment_index}"
-        return f"{self.message}; operation {self.operation_index + 1}, {segment}, last position {self.last_known_position.display()}"
+        segment = "" if self.segment_index is None else f", carried segment {self.segment_index + 1}"
+        return f"{self.message}; operation {self.operation_index + 1}{segment}, last position {self.last_known_position.display()}"
 
 
 def _plan_castling_move(board: chess.Board, move: chess.Move) -> PhysicalMovePlan:
@@ -210,6 +232,8 @@ def plan_physical_move(
     board: chess.Board,
     move: chess.Move,
     graveyard: GraveyardManager,
+    *,
+    manual_promotion=False,
 ) -> PhysicalMovePlan:
     if move not in board.legal_moves:
         raise ValueError(f"Move is not legal in the current position: {move.uci()}")
@@ -217,7 +241,7 @@ def plan_physical_move(
         return _plan_castling_move(board, move)
     if board.is_en_passant(move):
         return _plan_en_passant_move(board, move, graveyard)
-    if move.promotion is not None:
+    if move.promotion is not None and not manual_promotion:
         raise UnsupportedPhysicalMove("Promotion is recognized but physical execution is not implemented yet.")
 
     source = board_square_center(chess.square_name(move.from_square))
@@ -258,58 +282,115 @@ class PhysicalMoveExecutor:
             # Without feedback, a failed segment may have moved partially.
             self.carriage.position_known = False
             raise ExecutionFailure(
-                str(exc), operation_index, segment_index,
+                f"{segment.start.display()} → {segment.end.display()}: {exc}", operation_index, segment_index,
                 self.carriage.position, self.carriage.position_known,
             ) from exc
         self.carriage.position = segment.end
 
-    def execute(self, plan: PhysicalMovePlan, graveyard: GraveyardManager) -> None:
+    def move_empty(self, destination: Point, operation_index: int = 0) -> None:
         if not self.carriage.position_known:
-            self.hardware.magnet_off()
-            self.carriage.magnet_on = False
-            raise RuntimeError("Carriage position is unknown; manually reset it before moving")
+            raise RuntimeError("Carriage position is unknown; verify its physical position")
+        for segment in plan_carriage_path(self.carriage.position, destination):
+            self._move_segment(segment, operation_index, None)
 
-        deposited_capture = False
+    def execute_operation(self, operation: PieceOperation, operation_index: int) -> None:
+        stage = "approaching source"
         try:
-            for operation_index, operation in enumerate(plan.operations):
-                for segment in plan_carriage_path(self.carriage.position, operation.source):
-                    self._move_segment(segment, operation_index, None)
-
-                self.hardware.magnet_on()
-                self.carriage.magnet_on = True
-                time.sleep(MAGNET_PICKUP_SETTLE_TIME)
-                for segment_index, segment in enumerate(operation.carried_segments):
-                    self._move_segment(segment, operation_index, segment_index)
-                self.hardware.magnet_off()
-                self.carriage.magnet_on = False
-
-                if plan.graveyard_reservation is not None and operation.destination == plan.graveyard_reservation.point:
-                    graveyard.commit(plan.graveyard_reservation, plan.captured_piece)
-                    deposited_capture = True
-        except BaseException:
+            self.move_empty(operation.source, operation_index)
+            stage = "picking up piece"
+            self.hardware.magnet_on()
+            self.carriage.magnet_on = True
+            time.sleep(MAGNET_PICKUP_SETTLE_TIME)
+            for segment_index, segment in enumerate(operation.carried_segments):
+                self._move_segment(segment, operation_index, segment_index)
+            stage = "releasing piece at destination"
+            self.hardware.magnet_off()
+        except BaseException as exc:
             try:
                 self.hardware.magnet_off()
-            finally:
-                self.carriage.magnet_on = False
-            if plan.graveyard_reservation is not None and not deposited_capture:
-                graveyard.release(plan.graveyard_reservation)
-            raise
+            except Exception as cleanup_error:
+                print(f"Magnet shutoff failed: {cleanup_error}")
+            if isinstance(exc, ExecutionFailure):
+                raise
+            raise ExecutionFailure(
+                f"{stage}: {exc}", operation_index, None,
+                self.carriage.position, self.carriage.position_known,
+            ) from exc
         finally:
-            if self.carriage.magnet_on:
-                try:
-                    self.hardware.magnet_off()
-                finally:
-                    self.carriage.magnet_on = False
+            self.carriage.magnet_on = False
+
+    def execute(
+        self, plan: PhysicalMovePlan, graveyard: GraveyardManager,
+        on_complete: Callable[[CompletedOperation], None] = lambda _operation: None,
+    ) -> None:
+        reservation = plan.graveyard_reservation
+        try:
+            for index, operation in enumerate(plan.operations):
+                self.execute_operation(operation, index)
+                slot = reservation if reservation and operation.destination == reservation.point else None
+                if slot is not None:
+                    graveyard.commit(slot, plan.captured_piece)
+                on_complete(CompletedOperation(operation, slot))
+        finally:
+            if reservation is not None:
+                graveyard.release(reservation)
 
 
 class PhysicalMoveCoordinator:
-    """Keeps planning/commit on the caller thread and hardware on a worker."""
+    """Track physical operations independently of the committed chess moves."""
 
-    def __init__(self, executor: PhysicalMoveExecutor, graveyard: GraveyardManager) -> None:
+    def __init__(
+        self, executor: PhysicalMoveExecutor, graveyard: GraveyardManager,
+        initial_board: chess.Board | None = None,
+    ) -> None:
         self.executor = executor
         self.graveyard = graveyard
         self.state = MovementState.LISTENING
         self.last_error: BaseException | None = None
+        self.initial_pieces = None
+        self.pieces: dict[Point, chess.Piece] = {}
+        self.history: list[CompletedOperation | ManualPromotion] = []
+        self._move_start = None
+        self._worker = None
+        if initial_board is not None:
+            self._record_initial_board(initial_board)
+
+    def _record_initial_board(self, board: chess.Board) -> None:
+        self.initial_pieces = {
+            board_square_center(chess.square_name(square)): piece
+            for square, piece in board.piece_map().items()
+        }
+        self.pieces = self.initial_pieces.copy()
+
+    def _run_hardware(self, action, pump) -> None:
+        failure = None
+
+        def run():
+            nonlocal failure
+            try:
+                action()
+            except BaseException as exc:
+                failure = exc
+
+        worker = self._worker = threading.Thread(target=run, name="physical-move", daemon=False)
+        worker.start()
+        while worker.is_alive():
+            pump()
+            worker.join(timeout=0.01)
+        self._worker = None
+        if failure is not None:
+            raise failure
+
+    def wait_for_hardware(self) -> None:
+        if self._worker is not None and self._worker.ident is not None:
+            self._worker.join()
+
+    def _move_piece(self, operation: PieceOperation) -> None:
+        self.pieces[operation.destination] = self.pieces.pop(operation.source)
+
+    def _record_completed(self, completed: CompletedOperation) -> None:
+        self._move_piece(completed.operation)
+        self.history.append(completed)
 
     def perform_move(
         self,
@@ -319,66 +400,94 @@ class PhysicalMoveCoordinator:
         *,
         pump: Callable[[], None] = lambda: None,
         status: Callable[[str], None] = lambda _message: None,
+        promote: Callable[[ManualPromotion, bool], None] | None = None,
     ) -> PhysicalMovePlan:
+        if self.state is MovementState.ERROR:
+            raise RuntimeError("Verify the physical board and carriage after the previous error")
+        if self.initial_pieces is None:
+            self._record_initial_board(board)
+        self._move_start = len(self.history)
         self.state = MovementState.MOVE_RECOGNIZED
-        status(f"Move recognized: {move.uci()}")
+        status(f"Prepoznat potez {move.uci()}")
         self.state = MovementState.PLANNING
+        plan = None
         try:
-            plan = plan_physical_move(board, move, self.graveyard)
+            plan = plan_physical_move(board, move, self.graveyard, manual_promotion=promote is not None)
+            listener.pause()
+            self.state = MovementState.MOVING
+            status(f"U tijeku je potez {move.uci()}")
+            self._run_hardware(lambda: self.executor.execute(plan, self.graveyard, self._record_completed), pump)
+            if move.promotion is not None:
+                promotion = ManualPromotion(move.to_square, chess.Piece(move.promotion, board.turn))
+                promote(promotion, False)
+                self.pieces[board_square_center(chess.square_name(promotion.square))] = promotion.piece
+                self.history.append(promotion)
         except UnsupportedPhysicalMove:
             self.state = MovementState.LISTENING
             raise
-        except BaseException as exc:
+        except Exception as exc:
             self.state = MovementState.ERROR
             self.last_error = exc
-            status(f"Physical planning error: {exc}")
+            if plan is not None and plan.graveyard_reservation is not None:
+                self.graveyard.release(plan.graveyard_reservation)
             raise
 
-        listener.pause()
-        self.state = MovementState.MOVING
-        status(f"Moving: {move.uci()}")
-        outcome: list[BaseException | None] = [None]
-
-        def run_hardware() -> None:
-            try:
-                self.executor.execute(plan, self.graveyard)
-            except BaseException as exc:
-                outcome[0] = exc
-
-        worker = threading.Thread(target=run_hardware, name="physical-move", daemon=False)
-        worker.start()
-        while worker.is_alive():
-            pump()
-            worker.join(timeout=0.01)
-            if worker.is_alive():
-                time.sleep(0.005)
-
-        if outcome[0] is not None:
-            self.state = MovementState.ERROR
-            self.last_error = outcome[0]
-            status(f"Physical movement error: {outcome[0]}")
-            # Listening deliberately remains paused until explicit recovery.
-            raise outcome[0]
-
         board.push(move)
+        self._move_start = None
         self.state = MovementState.MOVE_COMPLETE
-        status(f"Move complete: {move.uci()}")
-        listener.resume()
+        status(f"Izvršen potez {move.uci()}")
         self.state = MovementState.LISTENING
-        self.last_error = None
+        listener.resume()
         return plan
 
-    def acknowledge_error_after_manual_recovery(self, listener: PausableListener) -> None:
-        """Resume after the user restores all pieces and manually centres the carriage.
+    def restore(self, *, pump, status, promote=None) -> None:
+        if self.state is MovementState.ERROR or not self.executor.carriage.position_known:
+            raise RuntimeError("Verify the physical board and carriage before moving again")
+        self.state = MovementState.MOVING
+        total = len(self.history)
+        try:
+            while self.history:
+                number = total - len(self.history) + 1
+                entry = self.history[-1]
+                if isinstance(entry, ManualPromotion):
+                    promote(entry, True)
+                    self.pieces[board_square_center(chess.square_name(entry.square))] = chess.Piece(
+                        chess.PAWN, entry.piece.color,
+                    )
+                else:
+                    reverse = entry.operation.reversed()
+                    route = f"{reverse.source.display()} → {reverse.destination.display()}"
+                    status(f"Pospremanje {number}/{total}   {route}")
+                    try:
+                        self._run_hardware(lambda: self.executor.execute_operation(reverse, number - 1), pump)
+                    except Exception as exc:
+                        raise RuntimeError(f"Pospremanje {number}/{total} {route}. {exc}") from exc
+                    self._move_piece(reverse)
+                    if entry.graveyard_slot is not None:
+                        self.graveyard.remove(entry.graveyard_slot)
+                self.history.pop()
+            if self.pieces != self.initial_pieces or any(self.graveyard.occupied_points(color) for color in chess.COLORS):
+                raise RuntimeError("Restored positions do not match the starting layout")
+            status("Vraćanje nosača na sjecište d4/e4/d5/e5.")
+            self._run_hardware(lambda: self.executor.move_empty(START_POSITION), pump)
+        except Exception as exc:
+            self.state = MovementState.ERROR
+            self.last_error = exc
+            raise
+        self.state = MovementState.MOVE_COMPLETE
 
-        This method never moves a motor. For a partially completed capture, the
-        user must also restore the physical pieces to match the unchanged chess
-        board before calling it.
-        """
-        if self.state is not MovementState.ERROR:
-            raise RuntimeError("There is no movement error to acknowledge")
+    def acknowledge_error_after_manual_recovery(self, listener: PausableListener) -> None:
+        """After a failed move, acknowledge restoring the pre-move layout and centring the carriage."""
+        if self.state is not MovementState.ERROR or self._move_start is None:
+            raise RuntimeError("There is no failed game move to acknowledge")
         self.executor.hardware.magnet_off()
         self.executor.carriage.reset_to_board_center()
+        for completed in reversed(self.history[self._move_start:]):
+            self._move_piece(completed.operation.reversed())
+            if completed.graveyard_slot is not None:
+                self.graveyard.remove(completed.graveyard_slot)
+        del self.history[self._move_start:]
+        self._move_start = None
         self.last_error = None
         listener.resume()
         self.state = MovementState.LISTENING

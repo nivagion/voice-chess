@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -116,6 +117,25 @@ class ShutdownTests(unittest.TestCase):
             self.assertEqual(supervisor.run_program("main.py"), 0)
             reset.assert_not_called()
 
+    def test_chess_and_calibration_share_the_supervisor_lock(self):
+        if os.name == "nt":
+            self.skipTest("Board lock uses Linux flock")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+
+            def running_chess(*args, **kwargs):
+                self.assertEqual(supervisor.run_exclusive("motor_and_magnet.py"), 4)
+                return 0
+
+            with patch.object(supervisor, "Path", return_value=path), patch.object(
+                supervisor, "run_program", side_effect=running_chess,
+            ):
+                self.assertEqual(supervisor.run_exclusive("main.py"), 0)
+            with patch.object(supervisor, "Path", return_value=path), patch.object(
+                supervisor, "run_program", return_value=0,
+            ):
+                self.assertEqual(supervisor.run_exclusive("motor_and_magnet.py"), 0)
+
     def test_supervisor_kills_unresponsive_child_before_reset(self):
         handlers = {}
         child = MagicMock()
@@ -138,10 +158,8 @@ class ShutdownTests(unittest.TestCase):
         child.terminate.assert_called_once()
         self.assertEqual(events, ["kill", "reset"])
 
-    def test_external_calibration_cleanup_attempts_remaining_devices(self):
-        path = Path(__file__).resolve().parents[2] / "motor_and_magnet.py"
-        if not path.exists():
-            self.skipTest("External calibration script is not installed")
+    def test_calibration_cleanup_attempts_remaining_devices(self):
+        path = Path(__file__).resolve().parents[1] / "motor_and_magnet.py"
         spec = importlib.util.spec_from_file_location("magnet_calibration", path)
         module = importlib.util.module_from_spec(spec)
         # Import is now safe: GPIO initialization is guarded by __main__.

@@ -1,10 +1,11 @@
-"""Desktop menu. Hardware scripts run only after an option is clicked."""
+"""Tkinter launcher for chess, calibration and local settings."""
 
 from pathlib import Path
-import shlex
 import subprocess
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
+
+from voice_chess_settings import Settings, choose_keyboard, match_setup
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -13,43 +14,99 @@ PROJECT_DIR = Path(__file__).resolve().parent
 class Launcher:
     def __init__(self, root):
         self.root = root
+        self.settings = Settings()
         self.process = None
+        self.mode = None
         root.title("Voice Chess")
-        root.geometry("460x330")
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
-        tk.Label(root, text="What would you like to do?", font=("Sans", 18)).pack(pady=(25, 16))
-        tk.Button(root, text="Play Chess", font=("Sans", 16),
-                  command=lambda: self.start("--chess", "Voice Chess")).pack(fill="x", padx=35, pady=6)
-        tk.Button(root, text="Magnet Calibration and Testing", font=("Sans", 16),
-                  command=lambda: self.start("--calibrate", "Magnet Calibration and Testing")).pack(fill="x", padx=35, pady=6)
-        tk.Button(root, text="Close", font=("Sans", 14), command=self.close).pack(fill="x", padx=35, pady=6)
-        tk.Label(root, text="Exit the program to return to this menu.", font=("Sans", 11)).pack(pady=12)
+        frame = ttk.Frame(root, padding=26)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Voice Chess", font=("Sans", 22)).pack(anchor="w", pady=(0, 12))
+        for label, action in (
+            ("Play Chess / Nova partija", self.play),
+            ("Magnet Calibration and Testing", self.calibrate),
+            ("Settings / Postavke", self.show_settings),
+            ("Zatvori", self.close),
+        ):
+            ttk.Button(frame, text=label, command=action, width=36).pack(fill="x", pady=4)
+        self.status = tk.StringVar()
+        ttk.Label(frame, textvariable=self.status, wraplength=320).pack(anchor="w", pady=(10, 0))
 
-    def start(self, option, title):
+    def play(self):
+        options = match_setup(self.root, self.settings)
+        if options:
+            side, level = options
+            self.start("--chess", "--side", side, "--difficulty", str(level))
+
+    def calibrate(self):
+        path = choose_keyboard(self.root, self.settings)
+        if path:
+            self.start("--calibrate", "--keyboard", path)
+
+    def show_settings(self):
+        window = tk.Toplevel(self.root)
+        window.title("Settings / Postavke")
+        window.transient(self.root)
+        window.grab_set()
+        frame = ttk.Frame(window, padding=16)
+        frame.pack()
+        ttk.Label(frame, text="Preferred keyboard").pack(anchor="w")
+        current = tk.StringVar()
+        ttk.Label(frame, textvariable=current).pack(anchor="w", pady=8)
+
+        def refresh():
+            current.set(self.settings.data.get("keyboard_name") or "Nema spremljene tipkovnice")
+            window.grab_set()
+
+        def change():
+            choose_keyboard(window, self.settings, change=True)
+            refresh()
+
+        def forget():
+            try:
+                self.settings.update(keyboard=None, keyboard_name=None)
+            except OSError as exc:
+                messagebox.showerror("Postavke", str(exc), parent=window)
+            refresh()
+
+        refresh()
+        for label, action in (("Change", change), ("Forget", forget), ("Zatvori", window.destroy)):
+            ttk.Button(frame, text=label, command=action).pack(side="left", padx=3)
+
+    def start(self, option, *arguments):
         if self.process is not None:
             return
-        command = shlex.join([str(PROJECT_DIR / "start_voice_chess.sh"), option])
         try:
-            # A separate terminal process lets us wait until its script exits.
             self.process = subprocess.Popen(
-                ["lxterminal", "--no-remote", f"--title={title}", "--command", command],
-                cwd=PROJECT_DIR,
+                [str(PROJECT_DIR / "start_voice_chess.sh"), option, *arguments], cwd=PROJECT_DIR,
             )
         except OSError as exc:
-            messagebox.showerror("Could not start program", str(exc), parent=self.root)
+            messagebox.showerror("Pokretanje nije uspjelo", str(exc), parent=self.root)
             return
+        self.mode = option
         self.root.withdraw()
-        self.root.after(250, self.check_finished)
+        self.root.after(150, self.check_finished)
 
     def check_finished(self):
-        if self.process.poll() is None:
-            self.root.after(250, self.check_finished)
+        code = self.process.poll()
+        if code is None:
+            self.root.after(150, self.check_finished)
             return
         self.process = None
         self.root.deiconify()
         self.root.lift()
+        if code == 0:
+            self.status.set("Figure su vraćene." if self.mode == "--chess" else "Kalibracija je zatvorena.")
+        elif code == 3:
+            self.status.set("Ploča i nosač ostavljeni su u trenutnom položaju. Prije partije ih ručno vrati na početak.")
+        elif code == 4:
+            self.status.set("Druga partija ili kalibracija još koristi ploču.")
+        elif code == 5:
+            self.status.set("")
+        else:
+            self.status.set(f"Program je završio s kodom {code}. Provjeri log i stvarni položaj ploče i nosača.")
 
     def close(self):
         if self.process is None:

@@ -1,6 +1,5 @@
 import os
 import chess
-import threading
 
 
 # veličina polja u pikselima
@@ -17,7 +16,7 @@ HL_LAST = (246, 246, 105)
 PAD_LEFT   = 28  # brojevi rankova
 PAD_RIGHT  = 28  # brojevi rankova
 PAD_TOP    = 22  # bvoje fileova
-PAD_BOTTOM = 52  # brojevi fileova + info linija
+PAD_BOTTOM = 162
 
 # Putanja do foldera sa slikama figura
 FIGURES_DIR = os.path.join(os.path.dirname(__file__), "figures")
@@ -29,6 +28,9 @@ _piece_cache = {}
 _screen = None
 _info_font = None
 _status_message = ""
+_heading = ""
+_buttons = ()
+_hitboxes = []
 
 # Mapiranje tipa figure na slovo iz imena PNG datoteka
 PIECE_LETTER = {
@@ -51,7 +53,7 @@ def init(width: int | None = None, height: int | None = None, caption="Voice Che
     (npr. nema pygame-a ili asseta).
     Funkciju je sigurno zvati više puta; ako je već inicijalizirano, napravi se no-op.
     """
-    global _enabled, _screen, _info_font, _warned
+    global _enabled, _screen, _info_font, _warned, TILE
     if _enabled:  # već je sve spremno
         return True
     try:
@@ -62,7 +64,11 @@ def init(width: int | None = None, height: int | None = None, caption="Voice Che
             _warned = True
         return False
 
-    pygame.init()
+    pygame.display.init()
+    pygame.font.init()
+    screen_height = pygame.display.Info().current_h
+    if screen_height and height is None:
+        TILE = min(TILE, max(48, (screen_height - BORDER * 2 - PAD_TOP - PAD_BOTTOM - 55) // 8))
     # izračunaj window size (ploča + border + padovi za oznake)
     board_size = TILE * 8
     w = board_size + BORDER*2 + PAD_LEFT + PAD_RIGHT
@@ -83,16 +89,23 @@ def pump():
     import pygame
     for ev in pygame.event.get():
         if ev.type == pygame.QUIT:
-            pygame.display.quit()
-            pygame.quit()
-            _screen = None
-            _enabled = False
+            close()
             raise SystemExit(0)
+        if ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+            for rect, action in _hitboxes:
+                if rect.collidepoint(ev.pos):
+                    action()
+                    break
 
 def set_status(message: str):
     """Set an application status line displayed on the next render."""
     global _status_message
     _status_message = message
+
+
+def set_controls(heading="", buttons=()):
+    global _heading, _buttons
+    _heading, _buttons = heading, buttons
 
 def render(board: chess.Board):
     """Iscrtava trenutno stanje šahovske ploče. Ako viewer nije aktivan, funkcija ne radi ništa."""
@@ -199,11 +212,35 @@ def render(board: chess.Board):
         rect_r = t.get_rect(midleft=(origin_x + board_size + 6, cy))
         _screen.blit(t, rect_r)
 
-    # info linija na dnu (čiji je potez + hint da se prozor može zatvoriti)
+    y = origin_y + board_size + 25
+    if _heading:
+        heading = _info_font.render(_heading, True, (10, 10, 10))
+        _screen.blit(heading, (origin_x, y))
+        y += 22
+
     msg = _status_message or f"Turn: {'White' if board.turn == chess.WHITE else 'Black'}"
-    color = (150, 20, 20) if "error" in msg.lower() else (10, 10, 10)
-    info = _info_font.render(msg, True, color)
-    _screen.blit(info, (origin_x, origin_y + board_size + 24))
+    available_width = _screen.get_width() - origin_x * 2
+    line = ""
+    for word in msg.split():
+        candidate = f"{line} {word}".strip()
+        if line and _info_font.size(candidate)[0] > available_width:
+            _screen.blit(_info_font.render(line, True, (30, 30, 30)), (origin_x, y))
+            y += 19
+            line = word
+        else:
+            line = candidate
+    _screen.blit(_info_font.render(line, True, (30, 30, 30)), (origin_x, y))
+
+    _hitboxes.clear()
+    x = origin_x
+    button_y = max(y + 20, _screen.get_height() - 52)
+    for label, action in _buttons:
+        surface = _info_font.render(label, True, (250, 250, 250))
+        rect = pygame.Rect(x, button_y, surface.get_width() + 22, 32)
+        pygame.draw.rect(_screen, (48, 62, 54), rect, border_radius=5)
+        _screen.blit(surface, surface.get_rect(center=rect.center))
+        _hitboxes.append((rect, action))
+        x = rect.right + 8
 
     pygame.display.flip()
 
@@ -217,3 +254,6 @@ def close():
     pygame.quit()
     _screen = None
     _enabled = False
+    _hitboxes.clear()
+    set_controls()
+    set_status("")

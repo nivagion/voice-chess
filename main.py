@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
+import argparse
 import os
 import re
-import sys
 import time
 import random
 import chess
 
+from contextlib import ExitStack
+
 import viewer
 from always_on_voice import AlwaysOnVoiceListener
 
-from bot_engine import StockfishBot, StockfishBotConfig, find_stockfish_path, difficulty_to_elo, print_difficulty_table
-from physical_hardware import FakeHardwareDriver, GpioHardwareDriver, install_exit_signal_handlers
+from bot_engine import StockfishBot, StockfishBotConfig, find_stockfish_path, difficulty_to_elo
+from physical_hardware import FakeHardwareDriver, GpioHardwareDriver
+from run_hardware_program import run_entrypoint
 from physical_movement import (
     GraveyardManager,
     PhysicalMoveCoordinator,
     PhysicalMoveExecutor,
-    UnsupportedPhysicalMove,
 )
 
 
@@ -47,60 +49,6 @@ def parse_move(board: chess.Board, raw: str) -> chess.Move | None:
     return move if move in board.legal_moves else None
 
 
-# "pumped" input (konzolni unos koji usput održava viewer responzivnim) mora ovako jer viewer koristi vlastitu petlju
-def input_pumped(prompt: str) -> str:
-    print(prompt, end="", flush=True)
-    buf = []
-    if os.name == "nt":
-        import msvcrt
-        while True:
-            viewer.pump()  # osvježava prozor ploče i evente
-            if msvcrt.kbhit():
-                ch = msvcrt.getwch()
-                if ch in ("\r", "\n"):
-                    print()
-                    return "".join(buf)
-                elif ch == "\b":
-                    if buf:
-                        buf.pop()
-                        print("\b \b", end="", flush=True)
-                else:
-                    buf.append(ch)
-                    print(ch, end="", flush=True)
-            time.sleep(0.01)
-    else:
-        import select
-        while True:
-            viewer.pump()
-            rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
-            if rlist:
-                line = sys.stdin.readline()
-                return line.rstrip("\n")
-
-
-def choose_side():
-    # pitaj igrača koju stranu želi igrati
-    # mozda za dodati da ako se ne odabere u X sekundi, random !!!
-    while True:
-        side = input_pumped("Choose side: [w]hite / [b]lack / [r]andom: ").strip().lower()
-        if side in ("w", "b", "r"):
-            break
-        print("Please enter w, b, or r.")
-    if side == "r":
-        side = random.choice(["w", "b"])
-        print(f"Random chose: {side.upper()}")
-    return side == "w"
-
-def choose_difficulty() -> int:
-    print_difficulty_table()
-    while True:
-        s = input_pumped("Bot difficulty [1-10]: ").strip()
-        if s.isdigit():
-            d = int(s)
-            if 1 <= d <= 10:
-                return d
-        print("Please enter a number 1..10.")
-
 # normaliizacija glasovnog unosa poteza
 def _normalize_spoken_move(text: str) -> str | None:
     """
@@ -110,7 +58,7 @@ def _normalize_spoken_move(text: str) -> str | None:
       "e seven to e eight queen"    -> "e7e8q"
 
     Vraća:
-      - "quit"  ako se prepozna naredba "quit game" (ili resign/exit game)
+      - "quit" za "quit game" ili "exit game", "resign" za predaju
       - "help"  ako se prepozna zahtjev za pomoć
       - "e2e4" / "e7e8q" ... za poteze
       - None    ako se ne može ispravno parsirati
@@ -128,15 +76,21 @@ def _normalize_spoken_move(text: str) -> str | None:
 
     # control words
     # Require a full quit phrase so a stray word cannot interrupt a move.
-    if tuple(tokens) in (("quit", "game"), ("resign", "game"), ("exit", "game")):
+    if tuple(tokens) in (("quit", "game"), ("exit", "game")):
         return "quit"
+    if tuple(tokens) in (("resign",), ("resign", "game")):
+        return "resign"
     if "help" in tokens:
         return "help"
 
     # makni riječi za figure + "filer" riječi tipa "from", "the" // da se moze reci "pawn e two to e four"
     PIECE_WORDS = {"pawn", "rook", "knight", "bishop", "queen", "king", "piece"}
     FILLER = {"on", "from", "to", "the", "my", "your", "at"}
-    tokens = [w for w in tokens if w not in PIECE_WORDS and w not in FILLER]
+    last = tokens[-1]
+    promotion_names = {"queen", "rook", "bishop", "knight"}
+    tokens = [w for w in tokens[:-1] if w not in PIECE_WORDS and w not in FILLER]
+    if last in promotion_names or (last not in PIECE_WORDS and last not in FILLER):
+        tokens.append(last)
 
     files = set("abcdefgh")
     rank_words = {
@@ -262,214 +216,296 @@ def _normalize_spoken_move(text: str) -> str | None:
     return f"{src}{dst}"
 
 
-def wait_for_voice_move(board: chess.Board, voice: AlwaysOnVoiceListener) -> chess.Move | None:
-    # glavna petlja za čekanje glasovnog poteza: čita tekst iz AlwaysOnVoiceListener-a,
-    # normalizira ga, provjerava kontrolne naredbe (quit/help) i vraća legalni potez
-    print("Say: 'pawn e two to e four' (or 'help', 'quit game').")
-    while True:
+class MatchScreen:
+    """Shared end-of-match confirmation for buttons and recognized speech."""
+
+    PLAY_BUTTONS = (("Resign / Predaj", "resign"), ("Završi partiju (prekid)", "quit"))
+    MOVE_HINT = 'Reci potez, npr. “pawn e two to e four”, ili “help”.'
+
+    def __init__(self, board):
+        self.board = board
+        self.pending = None
+        self.deadline = None
+        self.ending = None
+        self.moving = False
+        self.status = self.MOVE_HINT
+        self.restored = False
+
+    def request(self, action, *, spoken=False):
+        self.pending = action
+        self.deadline = time.monotonic() + 7 if spoken else None
+        print("Resign game?" if action == "resign" else "Quit game?")
+        self.render()
+
+    def confirm(self):
+        self.ending = self.pending
+        self.pending = None
+        self.render()
+
+    def cancel(self):
+        self.pending = None
+        print("Okay, continuing.")
+        self.render()
+
+    def handle_confirmation(self, text):
+        answer = text.strip().lower()
+        if answer in ("yes", "confirm", "yeah", "yep"):
+            self.confirm()
+        elif answer in ("no", "cancel", "continue"):
+            self.cancel()
+
+    def pump(self):
         viewer.pump()
+        if self.pending and self.deadline is not None and time.monotonic() >= self.deadline:
+            self.cancel()
+
+    def set_status(self, message):
+        print(f"[Physical] {message}")
+        self.status = message
+        self.render()
+
+    def render(self):
+        heading = ""
+        status = self.status
+        if self.ending:
+            buttons = ()
+            if self.moving:
+                heading = "Čekam dovršetak fizičke operacije."
+        elif self.pending:
+            heading = "Predati partiju?" if self.pending == "resign" else "Prekinuti partiju?"
+            if not self.moving:
+                status = 'Odaberi potvrdu ili reci “yes” / “confirm”. Za odustajanje reci “no”.'
+            buttons = (("Potvrdi", self.confirm), ("Nastavi partiju", self.cancel))
+        else:
+            buttons = tuple((label, lambda action=action: self.request(action))
+                            for label, action in self.PLAY_BUTTONS)
+        self.draw(heading, status, buttons)
+
+    def draw(self, heading, status, buttons=(), *, board=None):
+        viewer.set_controls(heading, buttons)
+        viewer.set_status(status)
+        viewer.render(board if board is not None else self.board)
+
+    def manual_promotion(self, promotion, reverse):
+        point = chess.square_name(promotion.square)
+        color = "bijelu" if promotion.piece.color else "crnu"
+        piece = {chess.QUEEN: "damu", chess.ROOK: "topa",
+                 chess.BISHOP: "lovca", chess.KNIGHT: "skakača"}[promotion.piece.piece_type]
+        if reverse:
+            instruction = f"Na {point} vrati pješaka iste boje umjesto promovirane figure."
+        else:
+            instruction = f"Na {point} zamijeni pješaka. Postavi {color} figuru ({piece}). Sačuvaj pješaka za pospremanje."
+        confirmed = False
+
+        def confirm():
+            nonlocal confirmed
+            confirmed = True
+
+        self.draw("Ručna zamjena figure", instruction, (("Zamjena je gotova", confirm),))
+        while not confirmed:
+            viewer.pump()
+            time.sleep(0.01)
+
+    def finish(self, result, movement, failure):
+        print(result)
+        action = None
+
+        def choose(value):
+            def select():
+                nonlocal action
+                action = value
+            return select
+
+        def draw(status, buttons=()):
+            self.draw(result, status, buttons, board=chess.Board() if self.restored else None)
+
+        while True:
+            if failure is not None:
+                close = ("Natrag na izbornik", choose("leave"))
+                # Log the full hardware error and show its location on the board window.
+                draw(f"Greška {failure}. Provjeri raspored, utore i nosač. Potreban je ručni povrat.", (close,))
+            elif self.restored:
+                draw("Figure su vraćene, utori su prazni i nosač je na početku.",
+                     (("Natrag na izbornik", choose("leave")),))
+            else:
+                draw("Povratak bez pospremanja ostavlja figure i nosač u trenutnom položaju.",
+                     (("Pospremi figure", choose("restore")), ("Natrag bez pospremanja", choose("leave"))))
+            while action is None:
+                viewer.pump()
+                time.sleep(0.01)
+            if action == "leave":
+                return 0 if self.restored else 3
+            action = None
+            try:
+                movement.restore(pump=viewer.pump, status=draw, promote=self.manual_promotion)
+            except Exception as exc:
+                print(f"[Physical] Restore failed: {exc}")
+                failure = str(exc)
+            else:
+                self.restored = True
+
+
+def wait_for_voice_move(board, voice, screen=None):
+    screen = screen if screen is not None else MatchScreen(board)
+    while not screen.ending:
+        screen.pump()
+        if screen.ending:
+            break
         text = voice.get_text_nowait()
         if not text:
             time.sleep(0.01)
             continue
 
         print(f"You said: {text}")
+        if screen.pending:
+            screen.handle_confirmation(text)
+            continue
         norm = _normalize_spoken_move(text)
-
-        # Only the explicit quit command asks for confirmation.
-        if norm == "quit":
-            print("Quit game? Say 'yes' or 'confirm' to leave, or 'no' to continue.")
-            confirm_deadline = time.time() + 7.0
-            while time.time() < confirm_deadline:
-                viewer.pump()
-                reply = voice.get_text_nowait()
-                if not reply:
-                    time.sleep(0.05)
-                    continue
-                print(f"Quit response: {reply}")
-                answer = reply.strip().lower()
-                if answer in ("yes", "confirm", "yeah", "yep"):
-                    return None
-                if answer in ("no", "cancel", "continue"):
-                    print("Okay, continuing. Say a move like 'pawn e two to e four'.")
-                    break
-            continue
-
-        if norm == "help" or norm is None:
-            print("Say moves like 'pawn e two to e four' or 'e seven to e eight queen'.")
-            continue
-
-        # parsiraj potez
-        move = parse_move(board, norm)
-        if move:
-            return move
-
-        print("Parsed speech, but move is illegal in this position. Try again.")
+        if norm in ("quit", "resign"):
+            screen.request(norm, spoken=True)
+        elif norm == "help" or norm is None:
+            screen.set_status(MatchScreen.MOVE_HINT + ' Za predaju reci “resign”.')
+        else:
+            move = parse_move(board, norm)
+            if move:
+                return move
+            screen.set_status("Taj potez nije legalan. Pokušaj ponovo.")
+    return None
 
 
-def random_bot_move(board: chess.Board) -> chess.Move:
-    # random legelan potez za bota
-    return random.choice(list(board.legal_moves))
-
-
-def announce_result(board: chess.Board):
+def result_text(board, human_color, ending):
+    if ending == "resign":
+        winner = "Crna" if human_color == chess.WHITE else "Bijela"
+        score = "0-1" if human_color == chess.WHITE else "1-0"
+        return f"{winner} pobjeđuje ({score}) · Predaja"
+    if ending == "quit":
+        return "Partija prekinuta"
     outcome = board.outcome()
     if outcome is None:
-        print("Game over.")
-        return
-    if outcome.termination == chess.Termination.CHECKMATE:
-        winner = "White" if outcome.winner else "Black"
-        print(f"Checkmate! {winner} wins.")
-    elif outcome.termination == chess.Termination.STALEMATE:
-        print("Draw by stalemate.")
-    elif outcome.termination == chess.Termination.INSUFFICIENT_MATERIAL:
-        print("Draw by insufficient material.")
-    elif outcome.termination == chess.Termination.FIFTY_MOVES:
-        print("Draw by fifty-move rule.")
-        print("Draw by fifty-move rule.")
-    elif outcome.termination == chess.Termination.THREEFOLD_REPETITION:
-        print("Draw by threefold repetition.")
-    else:
-        print(f"Game over: {outcome.termination}")
+        return "Partija zaustavljena zbog greške"
+    reasons = {
+        chess.Termination.CHECKMATE: "Mat",
+        chess.Termination.STALEMATE: "Pat",
+        chess.Termination.INSUFFICIENT_MATERIAL: "Nedovoljno figura za mat",
+        chess.Termination.SEVENTYFIVE_MOVES: "Pravilo 75 poteza",
+        chess.Termination.FIVEFOLD_REPETITION: "Peterostruko ponavljanje",
+    }
+    result = "Remi" if outcome.winner is None else "Pobjeda" if outcome.winner == human_color else "Poraz"
+    return f"{result} ({outcome.result()}) · {reasons[outcome.termination]}"
+
+
+def play_match(board, human_color, voice, bot, movement, screen):
+    failure = None
+    while not board.is_game_over() and not screen.ending:
+        screen.pump()
+        if screen.ending:
+            break
+        human_turn = board.turn == human_color
+        if human_turn:
+            screen.set_status(screen.MOVE_HINT)
+            move = wait_for_voice_move(board, voice, screen)
+            if move is None:
+                break
+        else:
+            screen.set_status("Računalo bira potez.")
+            try:
+                move = bot.choose_move(board) if bot else random.choice(list(board.legal_moves))
+            except Exception as exc:
+                print(f"Stockfish failed ({exc}); using random legal moves.")
+                bot = None
+                move = random.choice(list(board.legal_moves))
+            screen.pump()
+            while screen.pending:
+                screen.pump()
+                text = voice.get_text_nowait()
+                if text and screen.pending:
+                    screen.handle_confirmation(text)
+                time.sleep(0.01)
+            if screen.ending:
+                break
+
+        san = board.san(move)
+        screen.moving = True
+        try:
+            movement.perform_move(board, move, voice, pump=screen.pump,
+                                  status=screen.set_status, promote=screen.manual_promotion)
+        except Exception as exc:
+            print(f"[Physical] Move {move.uci()} failed: {exc}")
+            failure = f"pri potezu {move.uci()}. {exc}"
+            break
+        finally:
+            screen.moving = False
+
+        print(f"{'You' if human_turn else 'Bot'} played {move.uci()} ({san})")
+        print_board(board)
+
+    voice.pause()
+    return screen.finish(result_text(board, human_color, screen.ending), movement, failure)
 
 
 def main():
-    # postavljamo ploču, viewer, voice system i main loop 
-    print("Voice Chess)")
-    board = chess.Board()
-    human_is_white = choose_side()
+    parser = argparse.ArgumentParser(description="Voice Chess")
+    parser.add_argument("--side", choices=("w", "b", "r"))
+    parser.add_argument("--difficulty", type=int, choices=range(1, 11))
+    args = parser.parse_args()
+    side, difficulty = args.side, args.difficulty
+    if (side is None) != (difficulty is None):
+        parser.error("--side and --difficulty must be supplied together")
+    if side is None:
+        import tkinter as tk
+        from voice_chess_settings import Settings, match_setup
 
-    bot_level = choose_difficulty()
-    bot = None
-    engine_path = find_stockfish_path()
-    if not engine_path:
-        print("WARNING: Stockfish not found -> using random bot.")
-        print("Fix: install stockfish or place it in ./engines/")
-    else:
+        root = tk.Tk()
         try:
-            bot = StockfishBot(engine_path, StockfishBotConfig(level=bot_level, threads=1, hash_mb=64))
-            print(f"Bot enabled: Stockfish ({engine_path})")
-            print(f"Difficulty: {bot_level}/10 (~{difficulty_to_elo(bot_level)} Elo target)")
-        except Exception as e:
-            print(f"WARNING: Could not start Stockfish ({e}) -> using random bot.")
-            bot = None
+            root.withdraw()
+            options = match_setup(root, Settings())
+        finally:
+            root.destroy()
+        if options is None:
+            return 5
+        side, difficulty = options
+    human_color = (random.choice(("w", "b")) if side == "r" else side) == "w"
+    board = chess.Board()
+    screen = MatchScreen(board)
+    with ExitStack() as cleanup:
+        bot = None
+        engine_path = find_stockfish_path()
+        if engine_path:
+            try:
+                bot = StockfishBot(engine_path, StockfishBotConfig(level=difficulty, threads=1, hash_mb=64))
+                cleanup.callback(bot.close)
+                print(f"Stockfish difficulty {difficulty}/10 (~{difficulty_to_elo(difficulty)} Elo)")
+            except Exception as exc:
+                print(f"Could not start Stockfish ({exc}); using random legal moves.")
+        else:
+            print("Stockfish unavailable; using random legal moves.")
 
-    viewer.configure(figures_dir="figures", tile=80)
-    viewer.init()
-    viewer.pump()
-    viewer.render(board)
+        viewer.configure(figures_dir="figures", tile=80)
+        cleanup.callback(viewer.close)
+        if not viewer.init():
+            raise RuntimeError("The chessboard window could not open")
+        screen.draw("Voice Chess", "Pokretanje prepoznavanja govora.")
 
-    # Always-on mic (VOSK model za engleski)
-    MODEL_DIR = "models/vosk-model-small-en-us-0.15"
-    SAMPLE_RATE = 48000
-    voice = AlwaysOnVoiceListener(MODEL_DIR, sample_rate=SAMPLE_RATE, move_window=5.0, verbose=True)
-    voice.start()
+        voice = AlwaysOnVoiceListener("models/vosk-model-small-en-us-0.15", sample_rate=48000, verbose=True)
+        cleanup.callback(voice.stop)
+        voice.start()
 
-    # Real GPIO is the default on the physical board. For development/tests,
-    # VOICE_CHESS_FAKE_HARDWARE=1 selects a driver that only records commands.
-    try:
         if os.getenv("VOICE_CHESS_FAKE_HARDWARE") == "1":
             hardware = FakeHardwareDriver()
-            print("WARNING: Fake physical hardware enabled; pieces will not move.")
+            print("Fake physical hardware enabled.")
         else:
             hardware = GpioHardwareDriver()
-    except BaseException:
-        voice.stop()
-        if bot:
-            bot.close()
-        raise
-    graveyard = GraveyardManager()  # New instance resets all slots for this game.
-    movement = PhysicalMoveCoordinator(PhysicalMoveExecutor(hardware), graveyard)
-
-    def perform_physical_move(move: chess.Move) -> bool:
-        def show_status(message: str) -> None:
-            print(f"[Physical] {message}")
-            viewer.set_status(message)
-            viewer.render(board)
-
+        movement = PhysicalMoveCoordinator(PhysicalMoveExecutor(hardware), GraveyardManager(), board)
+        cleanup.callback(movement.wait_for_hardware)
+        cleanup.callback(hardware.close)
+        print(f"You are {'White' if human_color else 'Black'}.")
         try:
-            movement.perform_move(
-                board,
-                move,
-                voice,
-                pump=viewer.pump,
-                status=show_status,
-            )
-        except UnsupportedPhysicalMove as exc:
-            message = f"Move {move.uci()} rejected: {exc}"
-            print(message)
-            viewer.set_status(message)
-            viewer.render(board)
-            return False
-        except BaseException as exc:
-            message = f"Physical movement ERROR: {exc}"
-            print(message)
-            print(
-                "Listening remains paused and the chess move was not committed. "
-                "Turn the system off safely, manually place the carriage at the "
-                "centre between D/E and ranks 4/5, and restart the application. "
-                "The recovery API can also reset tracking without moving motors."
-            )
-            viewer.set_status(message)
-            viewer.render(board)
-            raise
-        return True
-
-    try:
-        print_board(board)
-        if human_is_white:
-            print("You are White. You move first.")
-        else:
-            print("You are Black. Bot moves first.")
-
-        # main loop: human <-> bot
-        while not board.is_game_over():
-            viewer.pump()
-            human_turn = (board.turn == chess.WHITE) == human_is_white
-            if human_turn:
-                # Čekaj potez
-                move = wait_for_voice_move(board, voice)
-                if move is None:
-                    print("You resigned / quit. Bye!")
-                    viewer.close()
-                    sys.exit(0)
-                human_san = board.san(move)
-                if not perform_physical_move(move):
-                    continue
-                print(f"You played: {move.uci()} ({human_san})")
-                print_board(board)
-                viewer.pump()
-                viewer.render(board)
-            else:
-                # bot igra nasumičan legalan potez
-                bot_move = bot.choose_move(board) if bot else random_bot_move(board)
-                bot_san = board.san(bot_move)
-                if not perform_physical_move(bot_move):
-                    continue
-                print(f"Bot played:  {bot_move.uci()} ({bot_san})")
-                print_board(board)
-                viewer.pump()
-                viewer.render(board)
-    finally:
-        try:
-            hardware.close()
-        except Exception as exc:
-            print(f"WARNING: Physical hardware cleanup failed: {exc}")
-        try:
-            voice.stop()
-        except Exception:
-            pass
-        try:
-            if bot:
-                bot.close()
-        except Exception:
-            pass
+            return play_match(board, human_color, voice, bot, movement, screen)
+        except SystemExit as exc:
+            if exc.code != 0:
+                raise
+            return 0 if screen.restored else 3
 
 
 if __name__ == "__main__":
-    install_exit_signal_handlers()
-    try:
-        main()
-    except KeyboardInterrupt:
-        viewer.close()
-        print("\nInterrupted. Goodbye!")
+    raise SystemExit(run_entrypoint(__file__, main))

@@ -14,9 +14,9 @@ A photo or short video of the assembled robot should be added here. The reposito
 
 This is an active hardware prototype, not a finished consumer product.
 
-- **Implemented:** offline English speech recognition, legal-move validation, Stockfish responses, the software board viewer, fake and Raspberry Pi hardware drivers, lane-based movement planning, ordinary captures, and hardware-free movement tests.
+- **Implemented:** offline English speech recognition, legal-move validation, Stockfish responses, the software board viewer, fake and Raspberry Pi hardware drivers, lane-based movement planning, captures, both sides of castling, en passant, and hardware-free movement tests.
 - **In development:** calibration and repeatability testing on the assembled mechanism, physical edge-case validation, recovery procedures, and demo documentation.
-- **Planned:** physical castling, en passant and promotion sequences, closed-loop homing or position feedback, and a recorded end-to-end hardware demo.
+- **Planned:** automatic promotion piece replacement, closed-loop homing or position feedback, and a recorded end-to-end hardware demo.
 
 ## Features
 
@@ -27,7 +27,7 @@ This is an active hardware prototype, not a finished consumer product.
 - Raspberry Pi GPIO driver for two stepper control channels and an electromagnet
 - Test double for safe development of the movement pipeline without physical hardware
 - Deterministic lane-based routes that carry pieces between, rather than across, occupied square centers
-- Capture handling that moves the captured piece to a reserved graveyard slot before moving the attacker
+- Captured-piece tracking by graveyard slot and end-of-match restoration along the executed paths
 - Separate horizontal and vertical steps-per-square calibration
 - Safety behavior that pauses microphone input during movement and leaves it paused after a motion error
 
@@ -62,7 +62,7 @@ The implementation targets a Raspberry Pi connected to:
 - two direction/stepper control channels for the XY carriage
 - an electromagnet for picking up pieces
 - a microphone for spoken commands
-- a display for the optional Pygame board view
+- a display for the launcher and Pygame board
 
 BCM pin assignments, pulse timing, and calibration values live in `physical_config.py`. Pin assignments should be reviewed against the assembled electronics before running on hardware.
 
@@ -113,7 +113,9 @@ Each piece color has 16 deterministic graveyard positions outside the board. For
 3. deposits it in that slot,
 4. moves the attacking piece to the destination square.
 
-The reservation is released if execution fails before the captured piece is deposited. Castling, en passant, and physical promotion are deliberately rejected because their multi-piece or replacement sequences are not implemented yet.
+The reservation is released if execution fails before the captured piece is deposited. En passant moves the attacking pawn before removing the captured pawn from its actual square. Castling parks the king, moves the rook through a separate lane, then finishes the king's move.
+
+After the magnet releases a piece, the game records the operation, including its source, destination, carried path, and the capture slot if used. Restoration reverses the order of completed operations and the direction of their paths. It updates the tracked positions and capture slots after each successful placement, then returns the empty carriage to its starting intersection. For promotion, the viewer asks the player to replace the pawn manually and to put that pawn back before reversing the promotion move.
 
 ## Calibration
 
@@ -137,7 +139,11 @@ new_steps = old_steps * target_distance_cm / measured_distance_cm
 ## Project Structure
 
 ```text
-main.py                         Game loop and move parsing
+start_voice_chess.sh            Desktop and diagnostic entry point
+voice_chess_launcher.py         Tkinter launcher and settings dialog
+voice_chess_settings.py         Local preferences and keyboard/pregame choices
+motor_and_magnet.py             Manual jog and magnet calibration window
+main.py                         Game loop, move parsing, and match controls
 always_on_voice.py              Background Vosk listener
 bot_engine.py                   Stockfish adapter and difficulty mapping
 physical_config.py              GPIO, timing, and calibration values
@@ -175,35 +181,51 @@ Alternatively, set `STOCKFISH_PATH` to an executable file.
 
 ## Running
 
-On this Raspberry Pi, double-click **Voice Chess** on the desktop to open a
-simple menu. Choose **Play Chess** or
-**Magnet Calibration and Testing** to run the
-corresponding program in a terminal. Exit that program to return to the menu,
-or select **Close** in the menu to leave. If a program fails, its terminal stays
-open to show the error; press Enter to return to the menu.
+On the Raspberry Pi, double-click **Voice Chess** on the desktop. **Play Chess**
+opens a pregame window for color and difficulty, with an option to remember the
+choices. Put the pieces on their starting squares, empty the graveyards, and
+center the carriage at the intersection of **d4/e4/d5/e5** before starting.
+There is no automatic homing.
 
-`start_voice_chess.sh` opens `voice_chess_launcher.py` using system Python and
-Tkinter. Selected programs use `venv` (or `.venv` if present instead). Chess uses
-the normal GPIO driver unless `VOICE_CHESS_FAKE_HARDWARE=1` is set in the
-environment. Calibration always controls real hardware.
+**Magnet Calibration and Testing** runs the repository's `motor_and_magnet.py`.
+Hold the arrow keys to jog, press **M** to toggle the magnet, and press **Q** or
+use the calibration window's exit button to return. The window shows the
+selected keyboard, direction and magnet state. The selected keyboard can send
+these keys even when the calibration window does not have focus.
 
-**Magnet Calibration and Testing** runs the existing
-`../motor_and_magnet.py` script from `/home/leo/Desktop/stepper`. Select the
-keyboard device when prompted, hold the arrow keys to move, press **M** to
-toggle the magnet, and press **Q** to exit back to the menu. The menu no longer
-offers full-square calibration.
+**Settings → Preferred keyboard** shows the saved calibration keyboard.
+**Change** selects a different device and **Forget** clears the setting. The
+chooser lists readable devices that have all four arrow keys, **M** and **Q**.
+A stable `/dev/input/by-id/…-event-kbd` is preferred, with a `by-path` fallback.
+A uniquely matched saved keyboard skips selection. If it is missing, choose
+again from the available devices. Preferences are stored in
+`${XDG_CONFIG_HOME:-$HOME/.config}/voice-chess/settings.json`.
 
-Before a game, use **Magnet Calibration and Testing** to position the magnet
-at the intersection of **d4/e4/d5/e5**, then exit and select **Play Chess**.
-The game assumes this starting position; there is no automatic homing.
+Say a move such as `pawn e two to e four`. **Resign / Predaj**, `resign` and
+`resign game` request resignation. **Završi partiju (prekid)**, `quit game`
+and `exit game` request an interruption. Confirm in the window or say
+`yes` / `confirm` while the microphone is listening. Say `no` to cancel.
+The window remains responsive during movement. The microphone pauses during
+physical moves, so use the buttons to confirm an end request at that time.
+Restoration becomes available once the full move and any manual promotion step
+have finished.
 
-The menu starts each program through `run_hardware_program.py`. It waits for
-the program process to exit before driving BCM 17, 21, 24, 20, and 23 low with
-pull-downs enabled. Closing the chessboard window exits the game instead of
-leaving it running in the background. Terminal closure, Ctrl+C, and SIGTERM request shutdown;
-an unresponsive child is killed after five seconds before GPIO is reset.
-Cleanup attempts every pin and reports failures instead of silently ignoring
-them. Fake-hardware chess skips the supervisor's GPIO reset.
+The same result screen handles wins, losses, draws, resignations and
+interruptions. **Pospremi figure** restores the starting layout and centers the
+carriage. **Natrag bez pospremanja** leaves the pieces and carriage in place.
+If movement fails, check the last reported position, piece and graveyards, with
+power isolated before handling the mechanism. The journal lives in the running
+game. After a partial failure, leaving without restoring, a crash or a restart,
+manually restore the starting layout and center the carriage before another game.
+
+The launcher uses `venv` or `.venv` and runs each game or calibration in a
+supervised process. A per-user lock prevents another game or calibration from
+this checkout's entry points from opening the board until the first exits and
+cleanup finishes. Closing the chessboard window exits immediately through GPIO
+cleanup. Terminal closure, Ctrl+C and SIGTERM request shutdown. An unresponsive
+child is killed after five seconds before the supervisor drives BCM 17, 21, 24,
+20, and 23 low with pull-downs enabled. Cleanup attempts every pin and reports
+failures. `VOICE_CHESS_FAKE_HARDWARE=1` skips GPIO use and the supervisor reset.
 
 Software cleanup cannot guarantee pin levels after SIGKILL of the supervisor,
 an OS crash, power loss, or GPIO-command failures. External pull-downs on the
@@ -211,20 +233,25 @@ motor-driver inputs and magnet switching input are required for an electrical
 fail-safe when GPIO is released or the Pi is unavailable. Verify these on the
 assembled circuit; software changes do not replace them.
 
-For hardware-free development, explicitly select the fake driver:
+To run from a terminal for logs or diagnostics:
 
 ```bash
-VOICE_CHESS_FAKE_HARDWARE=1 python main.py
+./start_voice_chess.sh
+./start_voice_chess.sh --chess --side w --difficulty 5
+./start_voice_chess.sh --calibrate
+VOICE_CHESS_FAKE_HARDWARE=1 ./start_voice_chess.sh
 ```
 
-On the Raspberry Pi, after verifying wiring and calibration, run `python main.py` without that variable to use the GPIO driver. The program asks for a side and Stockfish difficulty, then listens for commands such as `pawn e two to e four`.
+Fake hardware simulates GPIO and piece motion. It still uses the keyboard for
+interactive calibration and the microphone for interactive play. Automated
+tests use prerecorded text or mock inputs and do not open either device.
 
-Do not run `main.py` or the calibration utility on connected hardware until the pin assignments, carriage origin, emergency-stop procedure, and magnet polarity have been checked.
+Do not run the real hardware modes until the pin assignments, carriage origin,
+emergency-stop procedure, and magnet polarity have been checked.
 
 ## Limitations
 
-- Physical execution currently supports ordinary legal moves and ordinary captures only.
-- Castling, en passant, and physical piece replacement for promotion are recognized but rejected.
+- Automatic piece replacement for promotion and physical Chess960 castling are unavailable.
 - The lane planner is deterministic and does not perform global obstacle detection.
 - Carriage position is tracked in software; there is no closed-loop position feedback in the current code.
 - Recovery after partial movement requires the operator to restore the physical board and re-center the carriage.
@@ -233,7 +260,7 @@ Do not run `main.py` or the calibration utility on connected hardware until the 
 
 ## Future Work
 
-- Add safe physical sequences for castling, en passant, and promotion.
+- Automate replacing promoted pieces and returning their pawns during restoration.
 - Add homing or position sensors for closed-loop recovery.
 - Validate movement paths against physical piece dimensions and edge cases on the assembled board.
 - Add a recorded hardware demo and assembly documentation.
