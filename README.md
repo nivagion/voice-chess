@@ -175,6 +175,28 @@ Alternatively, set `STOCKFISH_PATH` to an executable file.
 
 ## Running
 
+On this Raspberry Pi, double-click **Voice Chess** on the desktop to open a
+simple menu. Choose **Play Chess** or
+**Magnet Calibration and Testing** to run the
+corresponding program in a terminal. Exit that program to return to the menu,
+or select **Close** in the menu to leave. If a program fails, its terminal stays
+open to show the error; press Enter to return to the menu.
+
+`start_voice_chess.sh` opens `voice_chess_launcher.py` using system Python and
+Tkinter. Selected programs use `venv` (or `.venv` if present instead). Chess uses
+the normal GPIO driver unless `VOICE_CHESS_FAKE_HARDWARE=1` is set in the
+environment. Calibration always controls real hardware.
+
+**Magnet Calibration and Testing** runs the existing
+`../motor_and_magnet.py` script from `/home/leo/Desktop/stepper`. Select the
+keyboard device when prompted, hold the arrow keys to move, press **M** to
+toggle the magnet, and press **Q** to exit back to the menu. The menu no longer
+offers full-square calibration.
+
+Before a game, use **Magnet Calibration and Testing** to position the magnet
+at the intersection of **d4/e4/d5/e5**, then exit and select **Play Chess**.
+The game assumes this starting position; there is no automatic homing.
+
 For hardware-free development, explicitly select the fake driver:
 
 ```bash
