@@ -198,12 +198,13 @@ opens manual FEN entry and **Prikaži FEN** validates it and shows whose turn it
 to remember those choices.
 
 Both flows show the board with White at the bottom, coordinates and a blue
-cross at the carriage starting position. Choose **Postavi figure ručno** or
-**Ploča je već postavljena**, then confirm the actual board, graveyards, carriage
+cross at the carriage starting position. Arrange or check the physical pieces,
+then confirm the actual board, graveyards, carriage
 at the D/E and 4/5 intersection, and the magnet being off. The three confirmations stay beside the start button, with a message naming
 what still needs confirming. Starting becomes available when they are complete. FEN preserves turn, castling rights and
-en passant, while graveyard contents are entered separately in **Groblja**.
-Each slot is identified by its physical column and rank. FEN does not determine
+en passant. In **Kreni iz pozicije**, tap a graveyard square beside the board
+to select a piece or **Prazno**. Each slot is identified by its physical column
+(0, 1, 10 or 11) and rank. FEN does not determine
 which captured or promoted pieces are physically present in the graveyards.
 
 **Otvori kalibraciju** opens calibration from setup and preserves the FEN and

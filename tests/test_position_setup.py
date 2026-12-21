@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import chess
+import viewer
 
 from match_position import MatchPosition
 from physical_geometry import graveyard_center
@@ -114,6 +115,15 @@ class SetupUITests(unittest.TestCase):
                             player_choice = next(w for w in widgets if isinstance(w, ttk.Combobox)
                                                  and "Nasumična" in w.cget("values"))
                             self.assertEqual(player_choice.get(), "Crna")
+                            hint = next(w for w in widgets if isinstance(w, ttk.Label)
+                                        and w.cget("textvariable") and "Testna pozicija za provjeru rokade" in root.getvar(w.cget("textvariable")))
+                            self.assertIn("Reci: short castle", root.getvar(hint.cget("textvariable")))
+                            self.assertTrue(hint.winfo_ismapped())
+                            presets.set("Vlastiti FEN")
+                            presets.event_generate("<<ComboboxSelected>>")
+                            window.update()
+                            self.assertFalse(hint.winfo_ismapped())
+                            self.assertEqual(root.getvar(hint.cget("textvariable")), "")
                             fen = next(w for w in widgets if isinstance(w, tk.Text))
                             fen.delete("1.0", "end")
                             fen.insert("1.0", "invalid FEN")
@@ -127,14 +137,53 @@ class SetupUITests(unittest.TestCase):
                             fen.insert("1.0", board.fen(en_passant="fen"))
                             window.update()
                             validate.invoke()
-                        radio = next(w for w in widgets if isinstance(w, ttk.Radiobutton))
-                        radio.invoke()
+                            self.assertFalse(any(isinstance(w, ttk.Notebook) for w in widgets))
+                            preview = next(w for w in widgets if isinstance(w, tk.Canvas) and hasattr(w, "image"))
+                            window.geometry("440x630")
+                            window.update()
+
+                            def edit_slot(column, rank, label):
+                                image_width = preview.image.width()
+                                self.assertEqual(image_width, preview.winfo_width())
+                                x, y, tile, _ = viewer.graveyard_rects(image_width, viewer.preview_tile(image_width))[column, rank]
+                                self.assertGreaterEqual(x, 0)
+                                self.assertLessEqual(x + tile, image_width)
+                                self.assertLessEqual(y + tile, preview.image.height())
+                                preview.event_generate("<Button-1>", x=x + tile // 2, y=y + tile // 2)
+                                window.update()
+                                editor = next(w for w in window.winfo_children() if isinstance(w, tk.Toplevel))
+                                self.assertEqual(editor.title(), f"Utor {column}/{rank + 1}")
+                                button = next(w for w in descendants(editor) if isinstance(w, ttk.Button)
+                                              and w.cget("text") == label)
+                                old_image = preview.image
+                                button.invoke()
+                                window.update()
+                                self.assertIsNot(old_image, preview.image)
+                                self.assertNotEqual(
+                                    [old_image.get(a, b) for a in range(x, x + tile) for b in range(y, y + tile)],
+                                    [preview.image.get(a, b) for a in range(x, x + tile) for b in range(y, y + tile)],
+                                )
+
+                            edit_slot(0, 7, "Dama")
+                            edit_slot(1, 1, "Top")
+                            edit_slot(1, 1, "Prazno")
+                            edit_slot(11, 0, "Skakač")
+                            edit_slot(10, 7, "Lovac")
+                        self.assertFalse(any(isinstance(w, ttk.Radiobutton) for w in widgets))
                         checks = [w for w in widgets if isinstance(w, ttk.Checkbutton)
                                   and w.cget("text") != "Zapamti odabir"]
                         self.assertEqual(len(checks), 3)
                         for check in checks:
                             check.invoke()
                         self.assertFalse(start.instate(["disabled"]))
+                        if custom:
+                            edit_slot(11, 0, "Top")
+                            self.assertTrue(start.instate(["disabled"]))
+                            edit_slot(11, 0, "Skakač")
+                            for check in checks:
+                                if not root.getvar(check.cget("variable")):
+                                    check.invoke()
+                            self.assertFalse(start.instate(["disabled"]))
                         calibrate = next(w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "Kalibracija")
                         with patch("voice_chess_settings.choose_keyboard", return_value="/dev/input/mock"), patch(
                             "subprocess.Popen", return_value=SimpleNamespace(poll=lambda: 0, returncode=0),
@@ -167,6 +216,7 @@ class SetupUITests(unittest.TestCase):
                     self.assertIsNotNone(result)
                     setup = MatchPosition.from_payload(result[2])
                     self.assertEqual(setup.board().turn, chess.BLACK if custom else chess.WHITE)
+                    self.assertEqual(setup.graveyard, {"0,7": "Q", "11,0": "n", "10,7": "b"} if custom else {})
                 finally:
                     root.destroy()
 

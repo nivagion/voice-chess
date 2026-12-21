@@ -14,12 +14,12 @@ SIDES = {"w": "Bijela", "b": "Crna", "r": "Nasumična"}
 
 # Each preset leaves the named move legal and puts its player on move.
 TEST_POSITIONS = {
-    "Bijeli · kratka rokada": ("4k3/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1", "king e one to g one"),
-    "Bijeli · duga rokada": ("4k3/8/8/8/8/8/8/R3K3 w Q - 0 1", "e1c1", "king e one to c one"),
-    "Crni · kratka rokada": ("4k2r/8/8/8/8/8/8/4K3 b k - 0 1", "e8g8", "king e eight to g eight"),
-    "Crni · duga rokada": ("r3k3/8/8/8/8/8/8/4K3 b q - 0 1", "e8c8", "king e eight to c eight"),
-    "Bijeli · en passant": ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6", "pawn e five to d six"),
-    "Crni · en passant": ("4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1", "e4d3", "pawn e four to d three"),
+    "Bijeli · kratka rokada": ("4k3/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1", "short castle"),
+    "Bijeli · duga rokada": ("4k3/8/8/8/8/8/8/R3K3 w Q - 0 1", "e1c1", "long castle"),
+    "Crni · kratka rokada": ("4k2r/8/8/8/8/8/8/4K3 b k - 0 1", "e8g8", "short castle"),
+    "Crni · duga rokada": ("r3k3/8/8/8/8/8/8/4K3 b q - 0 1", "e8c8", "long castle"),
+    "Bijeli · en passant": ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6", "d six"),
+    "Crni · en passant": ("4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1", "e4d3", "d three"),
 }
 
 
@@ -147,7 +147,7 @@ def match_setup(parent, settings, *, custom=False, initial_side=None, initial_le
     import chess
     import viewer
     from match_position import MatchPosition
-    from physical_geometry import board_square_center, START_POSITION
+    from physical_geometry import board_square_center, LEFT_GRAVEYARD_COLUMNS, START_POSITION
 
     configure_touch(parent)
     window = tk.Toplevel(parent)
@@ -191,89 +191,138 @@ def match_setup(parent, settings, *, custom=False, initial_side=None, initial_le
     if custom:
         fen_box.pack(fill="x", pady=4)
     test_hint = tk.StringVar()
-    ttk.Label(body, textvariable=test_hint, wraplength=540, foreground="#205a30").pack(anchor="w", pady=2)
+    hint_label = ttk.Label(body, textvariable=test_hint, wraplength=540, foreground="#205a30")
     error = tk.StringVar()
     error_label = ttk.Label(body, textvariable=error, foreground="#a02020", wraplength=540)
     error_label.pack(anchor="w")
     turn = tk.StringVar()
     ttk.Label(body, textvariable=turn, font=("Sans", 19)).pack(anchor="w", pady=8)
-    notebook = ttk.Notebook(body)
-    notebook.pack(fill="both", expand=True)
-    board_tab = ttk.Frame(notebook, padding=8)
-    slots_tab = ttk.Frame(notebook, padding=8)
-    notebook.add(board_tab, text="Ploča")
-    notebook.add(slots_tab, text="Groblja")
-    def fit_tab(_event=None):
-        page = window.nametowidget(notebook.select())
-        notebook.configure(height=page.winfo_reqheight())
-    notebook.bind("<<NotebookTabChanged>>", lambda _event: window.after_idle(fit_tab))
-
-    preview = ttk.Label(board_tab)
-    preview.pack()
-    mode = tk.StringVar(value="Postavi figure ručno")
-    modes = ttk.Frame(body)
-    modes.pack(fill="x")
-    for label in ("Postavi figure ručno", "Ploča je već postavljena"):
-        ttk.Radiobutton(modes, text=label, variable=mode, value=label).pack(anchor="w")
+    slot_hint = ttk.Label(body, text="Dodirni utor groblja za odabir figure.")
+    if custom:
+        slot_hint.pack(anchor="w")
+    preview = tk.Canvas(body, height=1, highlightthickness=0, borderwidth=0, background="#e6e6e6")
+    preview.pack(fill="x")
+    preview_image = preview.create_image(0, 0, anchor="nw")
     board_ok = tk.BooleanVar()
     slots_ok = tk.BooleanVar()
     carriage_ok = tk.BooleanVar()
     ttk.Checkbutton(controls, text="Figure odgovaraju slici", variable=board_ok).pack(anchor="w")
     slots_caption = tk.StringVar(value="Groblja su prazna")
     ttk.Checkbutton(controls, textvariable=slots_caption, variable=slots_ok).pack(anchor="w")
-    ttk.Checkbutton(controls, text="Nosač na križiću D/E–4/5, magnet isključen",
-                    variable=carriage_ok).pack(anchor="w")
+    carriage_caption = "Nosač na križiću D/E–4/5, magnet isključen"
+    carriage_check = ttk.Checkbutton(controls, text=carriage_caption, variable=carriage_ok)
+    carriage_check.pack(anchor="w")
+    carriage_width = carriage_check.winfo_reqwidth()
     readiness = tk.StringVar()
-    ttk.Label(controls, textvariable=readiness, wraplength=560,
-              foreground="#7b4013").pack(anchor="w", pady=(2, 6))
+    readiness_label = ttk.Label(controls, textvariable=readiness, wraplength=560, foreground="#7b4013")
+    readiness_label.pack(anchor="w", pady=(2, 6))
+
+    def resize_controls(event):
+        width = max(1, event.width - 24)
+        readiness_label.configure(wraplength=width)
+        caption = carriage_caption if width >= carriage_width else carriage_caption.replace(", ", ",\n")
+        carriage_check.configure(text=caption)
+
+    controls.bind("<Configure>", resize_controls)
     slot_values = {}
     piece_names = {"P": "Pješak", "N": "Skakač", "B": "Lovac", "R": "Top", "Q": "Dama"}
-    for index, (color, columns) in enumerate((("Bijelo groblje", (1, 0)), ("Crno groblje", (10, 11)))):
-        section = ttk.Frame(slots_tab)
-        section.grid(row=0, column=index, padx=6, sticky="n")
-        ttk.Label(section, text=color).grid(row=0, column=0, columnspan=2, pady=8)
-        for i, (column, rank) in enumerate((c, r) for c in columns for r in range(8)):
-            key = f"{column},{rank}"
-            variable = tk.StringVar(value="Prazno")
-            slot_values[key] = variable
-            ttk.Label(section, text=f"Utor {column}/{rank+1}").grid(row=2*rank+1, column=i // 8, sticky="w")
-            ttk.Combobox(section, textvariable=variable, values=["Prazno", *piece_names.values()],
-                         width=7, state="readonly" if custom else "disabled").grid(row=2*rank+2, column=i // 8, padx=3, pady=3)
     validated = None
+    displayed_setup = None
     result = None
 
     def position():
-        data = {}
-        for key, variable in slot_values.items():
-            label = variable.get()
-            if label != "Prazno":
-                symbol = next(symbol for symbol, name in piece_names.items() if name == label)
-                data[key] = symbol if int(key.split(",")[0]) in (0, 1) else symbol.lower()
-        return MatchPosition(fen.get("1.0", "end").strip(), data, custom).validate()
+        return MatchPosition(fen.get("1.0", "end").strip(), slot_values.copy(), custom).validate()
+
+    def draw_preview(setup):
+        width = preview.winfo_width()
+        if width <= 1:
+            return
+        board = setup.board()
+        pieces = {board_square_center(chess.square_name(sq)): piece for sq, piece in board.piece_map().items()}
+        pieces.update(setup.slots())
+        png = viewer.preview_png(board, pieces, start=START_POSITION, width=width)
+        preview.image = tk.PhotoImage(data=base64.b64encode(png))
+        preview.itemconfigure(preview_image, image=preview.image)
+        preview.rendered_width = width
+        preview.configure(height=preview.image.height())
+
+    def resize_preview(event):
+        if displayed_setup is not None and event.width != getattr(preview, "rendered_width", None):
+            draw_preview(displayed_setup)
+
+    preview.bind("<Configure>", resize_preview)
+    def resize_labels(event):
+        width = max(1, event.width - 32)
+        for label in (hint_label, error_label, slot_hint):
+            label.configure(wraplength=width)
+
+    body.bind("<Configure>", resize_labels, add="+")
 
     def update_preview():
-        nonlocal validated
+        nonlocal validated, displayed_setup
         try:
             setup = position()
             slots_caption.set("Groblja odgovaraju odabiru" if setup.graveyard else "Groblja su prazna")
-            board = setup.board()
-            pieces = {board_square_center(chess.square_name(sq)): piece for sq, piece in board.piece_map().items()}
-            pieces.update(setup.slots())
-            png = viewer.preview_png(board, pieces, start=START_POSITION)
-            preview.image = tk.PhotoImage(data=base64.b64encode(png))
-            preview.configure(image=preview.image)
-            window.update_idletasks()
-            fit_tab()
+            displayed_setup = setup
+            draw_preview(setup)
             validated = setup.payload()
-            notebook.select(board_tab)
-            turn.set("Na potezu je bijeli." if board.turn else "Na potezu je crni.")
+            turn.set("Na potezu je bijeli." if setup.board().turn else "Na potezu je crni.")
             error.set("")
         except (ValueError, KeyError) as exc:
-            validated = None
+            validated = displayed_setup = None
             turn.set("")
             error.set(str(exc))
-            preview.configure(image="")
+            preview.itemconfigure(preview_image, image="")
         update_start()
+
+    def edit_slot(event):
+        if not validated:
+            return
+        width = preview.winfo_width()
+        for (column, rank), (x, y, tile, _) in viewer.graveyard_rects(width, viewer.preview_tile(width)).items():
+            if x <= event.x < x + tile and y <= event.y < y + tile:
+                break
+        else:
+            return
+
+        key = f"{column},{rank}"
+        title = f"Utor {column}/{rank + 1}"
+        editor = tk.Toplevel(window)
+        editor.title(title)
+        editor.transient(window)
+        frame = ttk.Frame(editor, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=title, font=("Sans", 19)).grid(row=0, column=0, columnspan=2, pady=(0, 8))
+        previous = slot_values.get(key, "")
+        current = piece_names.get(previous.upper(), "Prazno")
+        ttk.Label(frame, text=f"Trenutno: {current}").grid(row=1, column=0, columnspan=2, pady=(0, 8))
+
+        def close_editor():
+            editor.destroy()
+            window.grab_set()
+
+        def choose(symbol):
+            if symbol != previous:
+                if symbol:
+                    slot_values[key] = symbol
+                else:
+                    slot_values.pop(key, None)
+                invalidate()
+                update_preview()
+            close_editor()
+
+        for index, (symbol, label) in enumerate([("", "Prazno"), *piece_names.items()]):
+            if column not in LEFT_GRAVEYARD_COLUMNS:
+                symbol = symbol.lower()
+            ttk.Button(frame, text=label, command=lambda value=symbol: choose(value)).grid(
+                row=2 + index // 2, column=index % 2, sticky="ew", padx=4, pady=4)
+        editor.protocol("WM_DELETE_WINDOW", close_editor)
+        editor.bind("<Escape>", lambda _event: close_editor())
+        editor.update_idletasks()
+        editor.grab_set()
+
+    if custom:
+        preview.bind("<Button-1>", edit_slot)
 
     def invalidate(*_args):
         nonlocal validated
@@ -299,7 +348,7 @@ def match_setup(parent, settings, *, custom=False, initial_side=None, initial_le
         nonlocal result
         try:
             setup = position()
-            if setup.payload() != validated or not all((board_ok.get(), slots_ok.get(), carriage_ok.get(), mode.get())):
+            if setup.payload() != validated or not all((board_ok.get(), slots_ok.get(), carriage_ok.get())):
                 invalidate()
                 return
             color = next(code for code, label in SIDES.items() if label == side.get())
@@ -346,8 +395,8 @@ def match_setup(parent, settings, *, custom=False, initial_side=None, initial_le
     ttk.Button(tools, text="Kalibracija", command=calibrate).pack(side="left", expand=True, fill="x", padx=(0, 4))
     ttk.Button(tools, text="Pomoć", command=lambda: messagebox.showinfo(
         "Kako postaviti?", "Postavi figure prema prikazu i fizičkim oznakama a–h i 1–8. "
-        "Bijeli je uvijek dolje. U kartici Groblja odaberi figuru za svaki zauzeti utor "
-        "ili ostavi Prazno te potvrdi raspored. FEN ne određuje sadržaj groblja. "
+        "Bijeli je uvijek dolje. Kod pokretanja iz pozicije dodirni utor groblja uz ploču "
+        "i odaberi figuru ili Prazno. FEN ne određuje sadržaj groblja. "
         "Plavi križić označava očekivani početni položaj nosača. "
         "Potvrdi ploču, groblja i položaj nosača prije pokretanja.", parent=window)).pack(side="left", expand=True, fill="x", padx=(4, 0))
     actions = ttk.Frame(controls)
@@ -359,27 +408,27 @@ def match_setup(parent, settings, *, custom=False, initial_side=None, initial_le
         invalidate()
         if preset.get() == "Vlastiti FEN":
             fen_box.pack(fill="x", pady=4, before=error_label)
-            test_hint.set("Unesi cijeli FEN pa odaberi Prikaži FEN.")
+            test_hint.set("")
+            hint_label.pack_forget()
+            update_preview()
             return
         fen_box.pack_forget()
-        position_fen, move, spoken = TEST_POSITIONS[preset.get()]
+        position_fen, _, spoken = TEST_POSITIONS[preset.get()]
         fen.delete("1.0", "end")
         fen.insert("1.0", position_fen)
         # Clear the modification flag before publishing the fresh preview.
         fen.edit_modified(False)
         side.set(SIDES["w" if chess.Board(position_fen).turn else "b"])
-        test_hint.set(f"Test potez {move}. Reci: {spoken}.")
+        description = "poteza en passant" if "en passant" in preset.get() else "rokade"
+        test_hint.set(f"Testna pozicija za provjeru {description}\nReci: {spoken}")
+        hint_label.pack(anchor="w", pady=2, before=error_label)
         update_preview()
 
     if custom:
         preset_choice.bind("<<ComboboxSelected>>", select_preset)
     validate_button.configure(command=update_preview)
-    for variable in (board_ok, slots_ok, carriage_ok, mode):
+    for variable in (board_ok, slots_ok, carriage_ok):
         variable.trace_add("write", update_start)
-    for variable in slot_values.values():
-        variable.trace_add("write", invalidate)
-    # Refresh the physical preview after editing graveyard slots.
-    ttk.Button(slots_tab, text="Potvrdi odabir i osvježi prikaz", command=update_preview).grid(row=1, column=0, columnspan=2, sticky="ew", pady=12)
     fen.bind("<<Modified>>", lambda _event: (invalidate(), fen.edit_modified(False)) if fen.edit_modified() else None)
     fen.edit_modified(False)
     if custom:

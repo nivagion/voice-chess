@@ -1,6 +1,8 @@
 import os
 import chess
 
+from physical_geometry import LEFT_GRAVEYARD_COLUMNS, RIGHT_GRAVEYARD_COLUMNS, RANKS
+
 
 # veličina polja u pikselima
 TILE = 80
@@ -17,6 +19,8 @@ PAD_LEFT   = 28  # brojevi rankova
 PAD_RIGHT  = 28  # brojevi rankova
 PAD_TOP    = 22  # bvoje fileova
 PAD_BOTTOM = 310
+LAYOUT_MARGIN = 8
+GRAVEYARD_COLUMNS = LEFT_GRAVEYARD_COLUMNS + RIGHT_GRAVEYARD_COLUMNS
 
 # Putanja do foldera sa slikama figura
 FIGURES_DIR = os.path.join(os.path.dirname(__file__), "figures")
@@ -50,6 +54,47 @@ def configure(*, figures_dir: str | None = None, tile: int | None = None):
     if tile:
         TILE = int(tile)
 
+def tile_for_width(width):
+    """Fit the eight board files and four physical graveyard columns."""
+    return max(1, (width - 2 * LAYOUT_MARGIN - PAD_LEFT - PAD_RIGHT) // 12)
+
+
+def board_origin(width, tile):
+    return (width - 8 * tile) // 2, BORDER + PAD_TOP
+
+
+def graveyard_rects(width, tile):
+    """Image-relative square bounds keyed by (physical column, zero-based rank)."""
+    x, y = board_origin(width, tile)
+    return {
+        (column, rank): (
+            x + (column - 2) * tile + (-PAD_LEFT if column < 2 else PAD_RIGHT),
+            y + (7 - rank) * tile, tile, tile,
+        )
+        for column in GRAVEYARD_COLUMNS for rank in RANKS
+    }
+
+
+def physical_pixel(point, width, tile):
+    x, y = board_origin(width, tile)
+    x += (point.x2 - 3) * tile / 2
+    # The extra space beside the board contains the rank labels. Keep paths
+    # through the adjacent physical lane centred in that space.
+    if point.x2 <= 2:
+        x -= PAD_LEFT
+    elif point.x2 == 3:
+        x -= PAD_LEFT / 2
+    elif point.x2 >= 20:
+        x += PAD_RIGHT
+    elif point.x2 == 19:
+        x += PAD_RIGHT / 2
+    return round(x), round(y + (15 - point.y2) * tile / 2)
+
+
+def preview_tile(width):
+    return min(48, tile_for_width(width))
+
+
 def init(width: int | None = None, height: int | None = None, caption="Voice Chess — Board View", hidden=False) -> bool:
                 # width/height su ili int ili None, a funkcija vraća bool koji kaže je li viewer aktivan
     """
@@ -74,16 +119,19 @@ def init(width: int | None = None, height: int | None = None, caption="Voice Che
     screen_height = display.current_h
     if screen_height and height is None:
         TILE = min(TILE, max(24, (screen_height - BORDER * 2 - PAD_TOP - PAD_BOTTOM - 55) // 8))
-    if display.current_w and width is None:
-        TILE = min(TILE, max(24, (display.current_w - 40 - BORDER * 2 - PAD_LEFT - PAD_RIGHT) // 8))
+    available_width = width if width is not None else display.current_w - 40
+    if available_width > 0:
+        TILE = min(TILE, tile_for_width(available_width))
     # izračunaj window size (ploča + border + padovi za oznake)
     board_size = TILE * 8
-    w = board_size + BORDER*2 + PAD_LEFT + PAD_RIGHT
+    w = TILE * 12 + 2 * LAYOUT_MARGIN + PAD_LEFT + PAD_RIGHT
     if width is None and display.current_w:
         w = min(display.current_w - 40, max(w, 660))
     h = board_size + BORDER*2 + PAD_TOP + PAD_BOTTOM
-    if width and height:
-        w, h = width, height
+    if width is not None:
+        w = width
+    if height is not None:
+        h = height
     _screen = pygame.display.set_mode((w, h), flags=pygame.HIDDEN if hidden else 0)
     pygame.display.set_caption(caption)
     _info_font = pygame.font.SysFont("DejaVu Sans", 20)
@@ -196,8 +244,8 @@ def render(board: chess.Board):
     board_size = TILE * 8
 
     # Početne koordinate (gornji lijevi kut polja a8)
-    origin_x = (_screen.get_width() - board_size) // 2
-    origin_y = BORDER + PAD_TOP
+    origin_x, origin_y = board_origin(_screen.get_width(), TILE)
+    label_font = pygame.font.SysFont("DejaVu Sans", min(20, max(12, TILE // 2)))
 
     # Pozadina oko ploče
     footer_lines = sum(len(wrapped_lines(text, _info_font, _screen.get_width() - 48))
@@ -240,45 +288,36 @@ def render(board: chess.Board):
         _screen.blit(img, (origin_x + c*TILE, origin_y + r*TILE))
 
     if _physical_pieces is not None:
-        def physical_pixel(point):
-            if point.x2 < 4:
-                x = origin_x - 40 + point.x2 * 8
-            elif point.x2 > 18:
-                x = origin_x + board_size + 8 + (point.x2 - 18) * 8
-            else:
-                x = origin_x + (point.x2 - 3) * TILE / 2
-            y = origin_y + (15 - point.y2) * TILE / 2
-            return round(x), round(y)
-
         from physical_geometry import graveyard_center
-        for column in (0, 1, 10, 11):
-            for rank in range(8):
-                center = physical_pixel(graveyard_center(column, rank))
-                pygame.draw.rect(_screen, (195, 195, 195), (center[0]-8, center[1]-14, 16, 28), 1)
-        for point, piece in _physical_pieces.items():
-            if point.x2 < 4 or point.x2 > 18:
-                center = physical_pixel(point)
-                image = pygame.transform.smoothscale(get_piece_image(piece), (15, 25))
-                pygame.draw.rect(_screen, (195, 195, 195), (center[0]-8, center[1]-14, 16, 28), 1)
-                _screen.blit(image, image.get_rect(center=center))
-        for label, x in (("W", origin_x - 36), ("B", origin_x + board_size + 24)):
-            _screen.blit(_info_font.render(label, True, (30, 30, 30)), (x, 12))
+        for (column, rank), bounds in graveyard_rects(_screen.get_width(), TILE).items():
+            rect = pygame.Rect(bounds)
+            # Neutral slots with a distinct outline, including empty slots.
+            pygame.draw.rect(_screen, (211, 211, 211), rect)
+            pygame.draw.rect(_screen, (138, 138, 138), rect, 1)
+            piece = _physical_pieces.get(graveyard_center(column, rank))
+            if piece:
+                _screen.blit(get_piece_image(piece), rect.topleft)
+            if rank == 7:
+                label = label_font.render(str(column), True, (10, 10, 10))
+                _screen.blit(label, label.get_rect(midbottom=(rect.centerx, origin_y - 6)))
+
         operation = _uncertain_operation or _active_operation
         if operation:
             color = (195, 35, 40) if _uncertain_operation else (25, 115, 205)
+            def pixel(point):
+                return physical_pixel(point, _screen.get_width(), TILE)
             for segment in operation.carried_segments:
-                pygame.draw.line(_screen, color, physical_pixel(segment.start), physical_pixel(segment.end), 3)
+                pygame.draw.line(_screen, color, pixel(segment.start), pixel(segment.end), 3)
             for point in (operation.source, operation.destination):
-                pygame.draw.circle(_screen, color, physical_pixel(point), max(10, TILE // 3), 3)
+                pygame.draw.circle(_screen, color, pixel(point), max(10, TILE // 3), 3)
             if _uncertain_operation:
-                center = physical_pixel(operation.source)
-                _screen.blit(_info_font.render("?", True, color), center)
+                _screen.blit(_info_font.render("?", True, color), pixel(operation.source))
 
     # Oznake fileova (a-h) dolje i gore
     files = "abcdefgh"
     for col in range(8):
         ch = files[col]
-        t = _info_font.render(ch, True, (10, 10, 10))
+        t = label_font.render(ch, True, (10, 10, 10))
         # dolje
         rect_b = t.get_rect(midtop=(origin_x + col*TILE + TILE/2, origin_y + board_size + 6))
         _screen.blit(t, rect_b)
@@ -289,13 +328,13 @@ def render(board: chess.Board):
     # Oznake rankova (8-1) lijevo i desno
     for row in range(8):
         ch = str(8 - row)
-        t = _info_font.render(ch, True, (10, 10, 10))
+        t = label_font.render(ch, True, (10, 10, 10))
         cy = origin_y + row*TILE + TILE/2
         # lijevo
-        rect_l = t.get_rect(midright=(origin_x - 6, cy))
+        rect_l = t.get_rect(center=(origin_x - PAD_LEFT / 2, cy))
         _screen.blit(t, rect_l)
         # desno
-        rect_r = t.get_rect(midleft=(origin_x + board_size + 6, cy))
+        rect_r = t.get_rect(center=(origin_x + board_size + PAD_RIGHT / 2, cy))
         _screen.blit(t, rect_r)
 
     y = origin_y + board_size + 25
@@ -351,20 +390,19 @@ def close():
     set_physical()
 
 
-def preview_png(board, pieces, *, start):
+def preview_png(board, pieces, *, start, width=600):
     """Render the existing physical board view for a Tk setup preview."""
     import io
     import pygame
 
-    configure(tile=48)
+    configure(tile=preview_tile(width))
     try:
-        init(width=480, height=756, hidden=True)
+        init(width=width, height=BORDER + PAD_TOP + TILE * 8 + PAD_BOTTOM, hidden=True)
         set_physical(pieces)
         set_controls()
         set_status("")
         render(board)
-        x = BORDER + PAD_LEFT + (start.x2 - 3) * TILE / 2
-        y = BORDER + PAD_TOP + (15 - start.y2) * TILE / 2
+        x, y = physical_pixel(start, _screen.get_width(), TILE)
         pygame.draw.line(_screen, (20, 100, 210), (x - 12, y), (x + 12, y), 4)
         pygame.draw.line(_screen, (20, 100, 210), (x, y - 12), (x, y + 12), 4)
         image = _screen.subsurface((0, 0, _screen.get_width(), BORDER + PAD_TOP + TILE * 8 + 27))
