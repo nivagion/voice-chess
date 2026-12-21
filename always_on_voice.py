@@ -2,24 +2,13 @@ import json
 import queue
 import threading
 import time
-from typing import Optional, List
+from typing import Optional
 
 import sounddevice as sd
 from vosk import Model, KaldiRecognizer
 
 
-def squares_grammar_words() -> List[str]:
-    files = ["a","b","c","d","e","f","g","h"]
-    ranks_words = ["one","two","three","four","five","six","seven","eight"]
-    return [f"{f} {r}" for f in files for r in ranks_words]
-
-
-PIECE_WORDS = ["pawn", "rook", "knight", "bishop", "queen", "king"]
-PROMO_WORDS = ["queen", "rook", "bishop", "knight", "q", "r", "b", "n"]
-CONTROL_WORDS = [
-    "help", "quit game", "resign", "resign game", "exit game",
-    "yes", "confirm", "yeah", "yep", "no", "cancel", "continue",
-]
+from voice_moves import grammar_phrases
 
 
 class AlwaysOnVoiceListener:
@@ -52,13 +41,7 @@ class AlwaysOnVoiceListener:
 
     def _make_recognizer(self) -> KaldiRecognizer:
         # Kreira KaldiRecognizer s listom dozvoljenih fraza (gramatika) za poboljšanje prepoznavanja
-        phrases = (
-            squares_grammar_words()
-            + ["to", "two", "too"]
-            + PROMO_WORDS
-            + PIECE_WORDS
-            + CONTROL_WORDS
-        )
+        phrases = grammar_phrases()
         return KaldiRecognizer(self.model, self.sample_rate, json.dumps(phrases))
 
     # ----- javni API -----

@@ -8,6 +8,7 @@ import chess
 
 from always_on_voice import AlwaysOnVoiceListener
 from main import MatchScreen, wait_for_voice_move
+from voice_moves import grammar_phrases
 import viewer
 
 
@@ -15,6 +16,14 @@ class LiveSpeechTests(unittest.TestCase):
     def listener(self):
         with patch("always_on_voice.Model"), patch("always_on_voice.KaldiRecognizer"):
             return AlwaysOnVoiceListener("unused", verbose=False)
+
+    def test_recognizer_uses_shared_grammar(self):
+        with patch("always_on_voice.Model"), patch("always_on_voice.KaldiRecognizer") as recognizer:
+            voice = AlwaysOnVoiceListener("unused", verbose=False)
+        model, sample_rate, grammar = recognizer.call_args.args
+        self.assertIs(model, voice.model)
+        self.assertEqual(sample_rate, voice.sample_rate)
+        self.assertEqual(json.loads(grammar), grammar_phrases())
 
     def test_partial_publication_final_clear_and_pause(self):
         voice = self.listener()

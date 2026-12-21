@@ -4,7 +4,7 @@ import os
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import chess
 
@@ -244,17 +244,57 @@ class MatchFlowTests(unittest.TestCase):
         self.assertTrue(movement.history)
         self.assertFalse(self.hardware.magnet_is_on)
 
+    def test_conflict_never_reaches_movement_coordinator(self):
+        board = chess.Board("4k3/8/8/8/8/8/8/1N2KN2 w - - 0 1")
+        screen = main.MatchScreen(board)
+        movement = Mock(spec=PhysicalMoveCoordinator)
+        move = chess.Move.from_uci("b1d2")
+        voice = Mock(spec=Transcript)
+        voice.get_text_nowait.side_effect = ["knight d two", "knight b one to d two"]
+
+        def perform(board, resolved, listener, **kwargs):
+            self.assertEqual(resolved, move)
+            self.assertEqual(screen.status, "Conflict. Say the move more precisely.")
+            board.push(resolved)
+            screen.ending = "quit"
+
+        movement.perform_move.side_effect = perform
+        with patch.object(screen, "finish", return_value=0):
+            self.assertEqual(main.play_match(board, chess.WHITE, voice, None, movement, screen), 0)
+        movement.perform_move.assert_called_once()
+        self.assertEqual(voice.get_text_nowait.call_count, 2)
+        self.assertEqual(board.move_stack, [move])
+
     def test_manual_promotion_is_reversed_before_pawn_motion(self):
-        board = chess.Board("4k3/P7/8/8/8/8/8/4K3 w - - 0 1")
-        movement = PhysicalMoveCoordinator(self.executor, self.slots, board)
-        confirmations = []
+        cases = (
+            ("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "pawn a eight", "a8", chess.QUEEN),
+            ("4k3/8/8/8/8/8/p7/4K3 b - - 0 1", "pawn a two a one knight", "a1", chess.KNIGHT),
+            ("r3k3/1P6/8/8/8/8/8/4K3 w - - 0 1", "pawn b seven takes a eight bishop", "a8", chess.BISHOP),
+        )
+        for fen, spoken, square, piece in cases:
+            with self.subTest(spoken=spoken):
+                board = chess.Board(fen)
+                color = board.turn
+                hardware = FakeHardwareDriver()
+                executor = PhysicalMoveExecutor(hardware)
+                movement = PhysicalMoveCoordinator(executor, GraveyardManager(), board)
+                confirmations = []
 
-        def confirm(promotion, reverse):
-            confirmations.append((chess.square_name(promotion.square), reverse, len(self.hardware.commands)))
+                def confirm(promotion, reverse):
+                    confirmations.append((chess.square_name(promotion.square), promotion.piece,
+                                          reverse, len(hardware.commands)))
 
-        spoken = main._normalize_spoken_move("pawn a seven to a eight queen")
-        movement.perform_move(board, chess.Move.from_uci(spoken), Transcript(), promote=confirm)
-        motion_count = len(self.hardware.commands)
-        movement.restore(pump=lambda: None, status=lambda _message: None, promote=confirm)
-        self.assertEqual(confirmations, [("a8", False, motion_count), ("a8", True, motion_count)])
-        self.assertEqual(movement.pieces, movement.initial_pieces)
+                voice = Transcript(spoken)
+                with patch.object(voice, "pause", wraps=voice.pause) as pause, patch.object(
+                    voice, "resume", wraps=voice.resume,
+                ) as resume:
+                    move = main.wait_for_voice_move(board, voice)
+                    movement.perform_move(board, move, voice, promote=confirm)
+                    pause.assert_called_once()
+                    resume.assert_called_once()
+                self.assertEqual(board.piece_at(chess.parse_square(square)), chess.Piece(piece, color))
+                motion_count = len(hardware.commands)
+                movement.restore(pump=lambda: None, status=lambda _message: None, promote=confirm)
+                self.assertEqual(confirmations, [(square, chess.Piece(piece, color), False, motion_count),
+                                                 (square, chess.Piece(piece, color), True, motion_count)])
+                self.assertEqual(movement.pieces, movement.initial_pieces)

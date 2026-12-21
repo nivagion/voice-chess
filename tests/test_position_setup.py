@@ -56,14 +56,14 @@ class PositionTests(unittest.TestCase):
         self.assertEqual(graveyard.pieces(), position.slots())
 
     def test_all_six_presets_offer_the_named_legal_move(self):
-        from main import _normalize_spoken_move
+        from voice_moves import resolve_spoken_moves
         self.assertEqual(len(TEST_POSITIONS), 6)
         for label, (fen, uci, spoken) in TEST_POSITIONS.items():
             with self.subTest(preset=label):
                 board = MatchPosition(fen, {}, True).board()
                 move = chess.Move.from_uci(uci)
                 self.assertIn(move, board.legal_moves)
-                self.assertEqual(_normalize_spoken_move(spoken), uci)
+                self.assertEqual(resolve_spoken_moves(board, spoken), [move])
                 if "en passant" in label:
                     self.assertTrue(board.is_en_passant(move))
                 else:

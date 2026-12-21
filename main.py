@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
 import os
-import re
 import time
 import random
 import chess
@@ -10,6 +9,7 @@ from contextlib import ExitStack
 
 import viewer
 from always_on_voice import AlwaysOnVoiceListener
+from voice_moves import CANCEL_WORDS, CONFIRM_WORDS, resolve_spoken_moves, spoken_control
 
 from bot_engine import StockfishBot, StockfishBotConfig, find_stockfish_path, difficulty_to_elo
 from physical_hardware import FakeHardwareDriver, GpioHardwareDriver
@@ -28,198 +28,18 @@ def print_board(board: chess.Board):
     print("  a b c d e f g h\n")
 
 
-def normalize_move_text(s: str) -> str:
-    # normalizira tekst poteza u čisti UCI format (uklanja razmake, "to", strelice, crtice, velika slova)
-    s = s.strip().lower()
-    s = s.replace(" to ", " ")
-    s = s.replace("->", " ")
-    s = s.replace("-", " ")
-    s = re.sub(r"\s+", "", s)
-    return s
-
-
-def parse_move(board: chess.Board, raw: str) -> chess.Move | None:
-    # pokušava parsirati tekst poteza u chess.Move i provjerava je li potez legalan u trenutnoj poziciji
-    text = normalize_move_text(raw)
-    try:
-        move = chess.Move.from_uci(text)
-    except ValueError:
-        return None
-    return move if move in board.legal_moves else None
-
-
-# normaliizacija glasovnog unosa poteza
-def _normalize_spoken_move(text: str) -> str | None:
-    """
-    Primjeri:
-      "pawn e two to e four"        -> "e2e4"
-      "rook a one a eight"          -> "a1a8"
-      "e seven to e eight queen"    -> "e7e8q"
-
-    Vraća:
-      - "quit" za "quit game" ili "exit game", "resign" za predaju
-      - "help"  ako se prepozna zahtjev za pomoć
-      - "e2e4" / "e7e8q" ... za poteze
-      - None    ako se ne može ispravno parsirati
-    """
-    t = (
-        text.lower()
-            .strip()
-            .replace("-", " ")
-            .replace(".", " ")
-    )
-    tokens = t.split()
-
-    if not tokens:
-        return None
-
-    # control words
-    # Require a full quit phrase so a stray word cannot interrupt a move.
-    if tuple(tokens) in (("quit", "game"), ("exit", "game")):
-        return "quit"
-    if tuple(tokens) in (("resign",), ("resign", "game")):
-        return "resign"
-    if "help" in tokens:
-        return "help"
-
-    # makni riječi za figure + "filer" riječi tipa "from", "the" // da se moze reci "pawn e two to e four"
-    PIECE_WORDS = {"pawn", "rook", "knight", "bishop", "queen", "king", "piece"}
-    FILLER = {"on", "from", "to", "the", "my", "your", "at"}
-    last = tokens[-1]
-    promotion_names = {"queen", "rook", "bishop", "knight"}
-    tokens = [w for w in tokens[:-1] if w not in PIECE_WORDS and w not in FILLER]
-    if last in promotion_names or (last not in PIECE_WORDS and last not in FILLER):
-        tokens.append(last)
-
-    files = set("abcdefgh")
-    rank_words = {
-        "one", "two", "three", "four", "five", "six", "seven", "eight",
-        "1", "2", "3", "4", "5", "6", "7", "8",
-    }
-    promo_words = {
-        "queen": "q", "rook": "r", "bishop": "b", "knight": "n",
-        "q": "q", "r": "r", "b": "b", "n": "n",
-    }
-
-    # krivo prepoznati brojevi
-    def words_to_digit(w: str) -> str:
-        m = {
-            "one": "1",
-            "two": "2", "too": "2", "to": "2", # 2 treba testirati jer to je i izmedu polja
-            "three": "3", "tree": "3", "free": "3",
-            "four": "4", "for": "4",
-            "five": "5",
-            "six": "6",
-            "seven": "7",
-            "eight": "8", "ate": "8",
-        }
-        return m.get(w, w)
-
-    def is_connector(w: str) -> bool:
-        # tretiramo samo "to"/"two"/"too"/"2" kao riječi koje povezuju početno i završno polje
-        return w in {"to", "two", "too", "2"}
-
-    def spoken_square_to_alg(words: list[str]) -> str | None:
-        """
-        Prihvaća:
-          ["e", "two"]  -> "e2"
-          ["e2"]        -> "e2"
-        """
-        if not words:
-            return None
-
-        # kompaktni oblik npr. "e2"
-        if len(words) == 1 and len(words[0]) == 2:
-            f, r = words[0][0], words[0][1]
-            if f in files and r in "12345678":
-                return words[0]
-
-        # razdvojeni oblik npr. ["e", "two"]
-        if len(words) >= 2 and words[0] in files and words[1] in rank_words:
-            r = words_to_digit(words[1])
-            if r in "12345678":
-                return words[0] + r
-
-        return None
-
-    src = dst = None
-    promo = None
-    n = len(tokens)
-
-    # 1. kompaktni oblik: "e2 e4" ili "e two e four"
-    i = 0
-    if n >= 2 and tokens[0] in files and tokens[1] in rank_words:
-        src = spoken_square_to_alg(tokens[0:2])
-        i = 2
-
-        # preskoči konektore ("to", "two", ...)
-        while i < n and is_connector(tokens[i]):
-            i += 1
-
-        # odredi target square, može biti u split ili compact obliku
-        if i + 1 < n:
-            dst_candidate = spoken_square_to_alg(tokens[i:i+2])
-            if dst_candidate:
-                dst = dst_candidate
-                i += 2
-            else:
-                dst_candidate = spoken_square_to_alg(tokens[i:i+1])
-                if dst_candidate:
-                    dst = dst_candidate
-                    i += 1
-
-        # provjeri ima li riječi za promociju na kraju
-        if i < n and tokens[i] in promo_words:
-            promo = tokens[i]
-
-    # 2. razdvoji oblik(to): "e two to e four" ili "e2 to e4"
-    if src is None or dst is None:
-        joined = " ".join(tokens)
-        left_right = re.split(r"\bto\b", joined)
-        if len(left_right) == 2:
-            left = left_right[0].strip()
-            right = left_right[1].strip()
-            right_parts = right.split()
-
-            # promocija na kraju desne strane?
-            if right_parts and right_parts[-1] in promo_words:
-                promo = right_parts[-1]
-                right_parts = right_parts[:-1]
-
-            src = spoken_square_to_alg(left.split())
-            dst = spoken_square_to_alg(right_parts)
-
-    # 3. simple patterns: "e2 e4" ili "e2 e4 q" ili "e two e four" ili "e two e four queen"
-    if src is None or dst is None:
-        parts = tokens
-
-        # e2 e4 / e2 e4 q
-        if len(parts) in (2, 3):
-            src = spoken_square_to_alg(parts[0:1])
-            dst = spoken_square_to_alg(parts[1:2])
-            if len(parts) == 3 and parts[2] in promo_words:
-                promo = parts[2]
-
-        # e two e four / e two e four queen
-        elif len(parts) in (4, 5):
-            src = spoken_square_to_alg(parts[0:2])
-            dst = spoken_square_to_alg(parts[2:4])
-            if len(parts) == 5 and parts[4] in promo_words:
-                promo = parts[4]
-
-    if not src or not dst:
-        return None
-
-    if promo:
-        return f"{src}{dst}{promo_words[promo]}"
-    return f"{src}{dst}"
-
-
 class MatchScreen:
     """Shared end-of-match confirmation for buttons and recognized speech."""
 
     PLAY_BUTTONS = (("Resign / Predaj", "resign"), ("Završi partiju (prekid)", "quit"))
     MOVE_HINT = 'Reci potez, npr. “pawn e two to e four”, ili “help”.'
+
+    HELP_TEXT = (
+        'Speak squares in English (a–h, one–eight). Examples: “pawn e four”, '
+        '“pawn e four takes f five”, “knight g one to f three”, “short castle”, '
+        '“pawn a eight knight”. On conflict, give the source square. '
+        'Promotion defaults to queen. Say “resign” to resign.'
+    )
 
     def __init__(self, board):
         self.board = board
@@ -276,9 +96,9 @@ class MatchScreen:
 
     def handle_confirmation(self, text):
         answer = text.strip().lower()
-        if answer in ("yes", "confirm", "yeah", "yep"):
+        if answer in CONFIRM_WORDS:
             self.confirm()
-        elif answer in ("no", "cancel", "continue"):
+        elif answer in CANCEL_WORDS:
             self.cancel()
 
     def pump(self):
@@ -399,16 +219,19 @@ def wait_for_voice_move(board, voice, screen=None):
         if screen.pending:
             screen.handle_confirmation(text)
             continue
-        norm = _normalize_spoken_move(text)
-        if norm in ("quit", "resign"):
-            screen.request(norm, spoken=True)
-        elif norm == "help" or norm is None:
-            screen.set_status(MatchScreen.MOVE_HINT + ' Za predaju reci “resign”.')
+        control = spoken_control(text)
+        if control in ("quit", "resign"):
+            screen.request(control, spoken=True)
+        elif control == "help":
+            screen.set_status(MatchScreen.HELP_TEXT)
         else:
-            move = parse_move(board, norm)
-            if move:
-                return move
-            screen.set_status("Taj potez nije legalan. Pokušaj ponovo.")
+            matches = resolve_spoken_moves(board, text)
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                screen.set_status("Conflict. Say the move more precisely.")
+            else:
+                screen.set_status("No matching legal move. Try again.")
     return None
 
 

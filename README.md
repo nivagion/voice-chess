@@ -48,7 +48,8 @@ Voice input
 ## System Architecture
 
 - `always_on_voice.py` runs Vosk recognition in a background thread and exposes pause/resume controls.
-- `main.py` normalizes speech, validates moves, coordinates turns, and updates the viewer.
+- `voice_moves.py` defines the spoken command vocabulary and resolves transcripts against legal chess moves.
+- `main.py` coordinates turns, voice commands, and viewer updates.
 - `bot_engine.py` wraps Stockfish through the `python-chess` UCI engine API.
 - `physical_geometry.py` maps chess squares and graveyard slots to carriage coordinates and motor steps.
 - `physical_movement.py` plans piece operations, executes them, tracks carriage state, and coordinates recovery behavior.
@@ -149,7 +150,8 @@ start_voice_chess.sh            Desktop and diagnostic entry point
 voice_chess_launcher.py         Tkinter launcher and settings dialog
 voice_chess_settings.py         Local preferences and keyboard/pregame choices
 motor_and_magnet.py             Manual jog and magnet calibration window
-main.py                         Game loop, move parsing, and match controls
+main.py                         Game loop and match controls
+voice_moves.py                  Shared voice vocabulary and legal move resolver
 always_on_voice.py              Background Vosk listener
 bot_engine.py                   Stockfish adapter and difficulty mapping
 physical_config.py              GPIO, timing, and calibration values
@@ -273,6 +275,57 @@ tests use prerecorded text or mock inputs and do not open either device.
 
 Do not run the real hardware modes until the pin assignments, carriage origin,
 emergency-stop procedure, and magnet polarity have been checked.
+
+## Voice Commands
+
+Speak chess squares in English using a file letter (`a`–`h`) and a rank
+(`one`–`eight`), such as “e four”. Compact squares such as `e4` also work in
+transcripts. The game checks every command against the legal moves of the
+current side. A single match is played immediately. If several moves match,
+“Conflict. Say the move more precisely.” appears; supply the source square or
+another missing detail in a new command. If no move matches, try again.
+
+| Command | Examples |
+| --- | --- |
+| Source and destination | `pawn e two to e four`, `rook a one a eight`, `e2 e4` |
+| Piece and destination | `pawn e4`, `pawn to e four`, `knight f three` |
+| Pawn destination | `e4`, `b six` |
+| Capture with source | `pawn e4 takes f5`, `pawn e4 f5`, `e4 takes f5`, `e4 to f5 capture` |
+| Capture with piece and target | `pawn takes f five`, `queen captures f5` |
+| Capture by piece alone | `queen takes`, `knight takes`, `pawn takes` |
+| Castle | `castle`, `castles`, `short castle`, `long castle` |
+| Promotion | `pawn a7 to a8 queen`, `pawn a8 knight`, `a7 a8 rook`, `a8 bishop`, `pawn b7 takes a8 knight` |
+
+- Piece names, source and destination squares, capture words, castle sides and
+  promotion choices all constrain the move. `takes`, `capture` and `captures`
+  require a legal capture. With both squares given, the capture word is optional.
+  A capture word with only a target and no piece name (e.g. `takes f5`) searches
+  for a unique legal capture to that square.
+- A bare destination selects a pawn of the side to move. It allows a quiet move
+  or en passant (e.g. `d six`). For an ordinary capture, specify a piece name,
+  a source square or a capture word. Named pawns can capture by destination.
+- Castling accepts `king castle`, `kingside castle`, `king side castle` and `short castle`
+  for kingside, and `queen castle`, `queenside castle`, `queen side castle` and
+  `long castle` for queenside. `castle` alone requires exactly one legal castle.
+  Coordinate-based castling also works.
+- Promotion defaults to queen. Specify `queen`, `rook`, `bishop` or `knight`
+  (or `q`, `r`, `b`, `n`) to choose a promotion piece. The board prompts for the
+  manual replacement and touch confirmation after moving the pawn, for either color.
+- Rank aliases include `to`/`too` for two, `tree`/`free` for three, `for` for four,
+  and `ate` for eight. Between squares, `to`, `two` and `too` act as connectors.
+- Say `help` to display examples. `quit game`, `exit game`, `resign` and
+  `resign game` request confirmation. Answer `yes`, `confirm`, `yeah` or `yep`
+  to confirm, or `no`, `cancel` or `continue` to cancel.
+
+The vocabulary and command resolver live in `voice_moves.py`. Its
+`grammar_phrases()` function supplies the grammar used by the Vosk recognizer
+in `always_on_voice.py`. When adding aliases or command forms, update the shared
+vocabulary, parser and hardware-free transcript tests together. Use
+`vosk.Model.vosk_model_find_word()` with the bundled English model to check the
+individual words in any new grammar phrase. The model recognizes `king side`
+and `queen side` as separate words; the resolver also accepts the joined
+spellings. Compact numeric squares are transcript inputs, while the grammar
+uses spoken rank words.
 
 ## Limitations
 
