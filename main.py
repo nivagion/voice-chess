@@ -15,7 +15,6 @@ from bot_engine import StockfishBot, StockfishBotConfig, find_stockfish_path, di
 from physical_hardware import FakeHardwareDriver, GpioHardwareDriver
 from run_hardware_program import run_entrypoint
 from physical_movement import (
-    GraveyardManager,
     PhysicalMoveCoordinator,
     PhysicalMoveExecutor,
 )
@@ -354,7 +353,7 @@ class MatchScreen:
 
         def draw(status, buttons=()):
             viewer.set_physical(movement.pieces, movement.active_operation, movement.uncertain_operation)
-            self.draw(result, status, buttons, board=chess.Board() if self.restored else None)
+            self.draw(result, status, buttons)
 
         while True:
             if failure is not None:
@@ -362,10 +361,10 @@ class MatchScreen:
                 # Log the full hardware error and show its location on the board window.
                 draw(f"Greška {failure}. Provjeri raspored, utore i nosač. Potreban je ručni povrat.", (close,))
             elif self.restored:
-                draw("Figure su vraćene, utori su prazni i nosač je na početku.",
+                draw("Potvrđeni početni raspored ploče i groblja je vraćen. Nosač je na početku.",
                      (("Natrag na izbornik", choose("leave")),))
             else:
-                draw("Povratak bez pospremanja ostavlja figure i nosač u trenutnom položaju.",
+                draw("Pospremanje vraća potvrđeni početni raspored ove partije, uključujući groblja. Povratak bez pospremanja ostavlja trenutni raspored.",
                      (("Pospremi figure", choose("restore")), ("Natrag bez pospremanja", choose("leave"))))
             while action is None:
                 viewer.pump()
@@ -494,25 +493,16 @@ def main():
     parser = argparse.ArgumentParser(description="Voice Chess")
     parser.add_argument("--side", choices=("w", "b", "r"))
     parser.add_argument("--difficulty", type=int, choices=range(1, 11))
+    parser.add_argument("--setup", help="Confirmed physical setup JSON from the launcher")
     args = parser.parse_args()
-    side, difficulty = args.side, args.difficulty
-    if (side is None) != (difficulty is None):
-        parser.error("--side and --difficulty must be supplied together")
-    if side is None:
-        import tkinter as tk
-        from voice_chess_settings import Settings, match_setup
+    from match_position import MatchPosition
 
-        root = tk.Tk()
-        try:
-            root.withdraw()
-            options = match_setup(root, Settings())
-        finally:
-            root.destroy()
-        if options is None:
-            return 5
-        side, difficulty = options
+    if args.setup is None or args.side is None or args.difficulty is None:
+        parser.error("Use the launcher to confirm the physical setup before starting")
+    side, difficulty = args.side, args.difficulty
+    setup = MatchPosition.from_payload(args.setup)
     human_color = (random.choice(("w", "b")) if side == "r" else side) == "w"
-    board = chess.Board()
+    board, graveyard = setup.initialize()
     screen = MatchScreen(board)
     with ExitStack() as cleanup:
         bot = None
@@ -542,7 +532,7 @@ def main():
             print("Fake physical hardware enabled.")
         else:
             hardware = GpioHardwareDriver()
-        movement = PhysicalMoveCoordinator(PhysicalMoveExecutor(hardware), GraveyardManager(), board)
+        movement = PhysicalMoveCoordinator(PhysicalMoveExecutor(hardware), graveyard, board)
         cleanup.callback(movement.wait_for_hardware)
         cleanup.callback(hardware.close)
         print(f"You are {'White' if human_color else 'Black'}.")
@@ -554,5 +544,28 @@ def main():
             return 0 if screen.restored else 3
 
 
+def launch():
+    # Setup must precede the GPIO lock so its calibration shortcut can run.
+    import sys
+    if not any(argument.split("=")[0] == "--setup" for argument in sys.argv[1:]):
+        import tkinter as tk
+        from voice_chess_settings import Settings, match_setup
+        parser = argparse.ArgumentParser(description="Voice Chess")
+        parser.add_argument("--side", choices=("w", "b", "r"))
+        parser.add_argument("--difficulty", type=int, choices=range(1, 11))
+        options = parser.parse_args()
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            result = match_setup(root, Settings(), initial_side=options.side, initial_level=options.difficulty)
+        finally:
+            root.destroy()
+        if result is None:
+            return 5
+        side, level, setup = result
+        sys.argv = [sys.argv[0], "--side", side, "--difficulty", str(level), "--setup", setup]
+    return run_entrypoint(__file__, main)
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_entrypoint(__file__, main))
+    raise SystemExit(launch())

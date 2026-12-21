@@ -19,4 +19,7 @@ case "${1:-}" in
     *) printf 'Usage: %s [--chess|--calibrate]\n' "$0" >&2; exit 2 ;;
 esac
 shift
+if [[ "$program" == "main.py" ]]; then
+    exec "$python_bin" -u "$project_dir/main.py" "$@"
+fi
 exec "$python_bin" -u "$project_dir/run_hardware_program.py" "$program" "$@"

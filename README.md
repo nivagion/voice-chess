@@ -121,7 +121,7 @@ Every carried segment is checked against occupied positions. The planner tries t
 
 The viewer shows confirmed physical positions, both graveyards, the planned path and source/destination highlights. Positions change only after a successful release. A failed transfer preserves the last confirmed layout and marks the active transfer uncertain. Automatic continuation remains blocked until manual verification and recovery. No automatic fallback to the old reverse-history plan occurs. State remains in memory, so a restart requires manual restoration.
 
-Promotion identity follows each promoted piece, including captures into a graveyard. Before restoration, the viewer asks the operator to replace each promoted piece with its original pawn at its current location. Once complete, the executor verifies the initial layout and empty graveyards, then parks the empty carriage at its starting intersection.
+Promotion identity follows each promoted piece, including captures into a graveyard. Before restoration, the viewer asks the operator to replace each promoted piece with its original pawn at its current location. Once complete, the executor verifies the initial board and graveyard layout, then parks the empty carriage at its starting intersection.
 
 ## Calibration
 
@@ -187,17 +187,34 @@ Alternatively, set `STOCKFISH_PATH` to an executable file.
 
 ## Running
 
-On the Raspberry Pi, double-click **Voice Chess** on the desktop. **Play Chess**
-opens a pregame window for color and difficulty, with an option to remember the
-choices. Put the pieces on their starting squares, empty the graveyards, and
-center the carriage at the intersection of **d4/e4/d5/e5** before starting.
-There is no automatic homing.
+On the Raspberry Pi, double-click **Voice Chess** on the desktop.
+**Nova partija** prepares a standard starting board and empty graveyards.
+**Kreni iz pozicije** offers six ready test positions for White/Black kingside
+and queenside castling and en passant. Selecting a preset updates the board,
+selects the player on move and shows the spoken test command. **Vlastiti FEN**
+opens manual FEN entry and **Prikaži FEN** validates it and shows whose turn it is. Color and difficulty are selected before every match, with an option
+to remember those choices.
 
-**Magnet Calibration and Testing** runs the repository's `motor_and_magnet.py`.
-Hold the arrow keys to jog, press **M** to toggle the magnet, and press **Q** or
-use the calibration window's exit button to return. The window shows the
-selected keyboard, direction and magnet state. The selected keyboard can send
-these keys even when the calibration window does not have focus.
+Both flows show the board with White at the bottom, coordinates and a blue
+cross at the carriage starting position. Choose **Postavi figure ručno** or
+**Ploča je već postavljena**, then confirm the actual board, graveyards, carriage
+at the D/E and 4/5 intersection, and the magnet being off. The three confirmations stay beside the start button, with a message naming
+what still needs confirming. Starting becomes available when they are complete. FEN preserves turn, castling rights and
+en passant, while graveyard contents are entered separately in **Groblja**.
+Each slot is identified by its physical column and rank. FEN does not determine
+which captured or promoted pieces are physically present in the graveyards.
+
+**Otvori kalibraciju** opens calibration from setup and preserves the FEN and
+graveyard choices on return. Confirm the carriage again afterwards.
+**Kako postaviti?** explains the preparation steps. Long setup pages scroll,
+with large start/cancel controls kept at the bottom of the window.
+
+**Kalibracija magneta** runs the repository's `motor_and_magnet.py`.
+Hold the arrows to jog and press **M** to toggle the magnet. The window shows
+**Magnet: uključen / isključen**, updated on the next UI tick (15 ms).
+Use **Završi kalibraciju** to return. **Kako radi?** contains the technical
+directions, Q/Ctrl+C exit shortcuts and the fact that the chosen keyboard
+also controls calibration outside the window.
 
 **Settings → Preferred keyboard** shows the saved calibration keyboard.
 **Change** selects a different device and **Forget** clears the setting. The
@@ -217,8 +234,10 @@ Restoration becomes available once the full move and any manual promotion step
 have finished.
 
 The same result screen handles wins, losses, draws, resignations and
-interruptions. **Pospremi figure** restores the starting layout and centers the
-carriage. **Natrag bez pospremanja** leaves the pieces and carriage in place.
+interruptions. **Pospremi figure** restores the confirmed starting layout of
+that match, including any graveyard pieces already present at setup, then
+centers the carriage. Standard matches return to the standard board and empty
+graveyards. The viewer continues to show the confirmed physical positions. **Natrag bez pospremanja** leaves the pieces and carriage in place.
 If movement fails, check the last reported position, piece and graveyards, with
 power isolated before handling the mechanism. The journal lives in the running
 game. After a partial failure, leaving without restoring, a crash or a restart,

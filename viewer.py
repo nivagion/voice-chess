@@ -16,7 +16,7 @@ HL_LAST = (246, 246, 105)
 PAD_LEFT   = 28  # brojevi rankova
 PAD_RIGHT  = 28  # brojevi rankova
 PAD_TOP    = 22  # bvoje fileova
-PAD_BOTTOM = 250
+PAD_BOTTOM = 310
 
 # Putanja do foldera sa slikama figura
 FIGURES_DIR = os.path.join(os.path.dirname(__file__), "figures")
@@ -50,7 +50,7 @@ def configure(*, figures_dir: str | None = None, tile: int | None = None):
     if tile:
         TILE = int(tile)
 
-def init(width: int | None = None, height: int | None = None, caption="Voice Chess — Board View") -> bool:
+def init(width: int | None = None, height: int | None = None, caption="Voice Chess — Board View", hidden=False) -> bool:
                 # width/height su ili int ili None, a funkcija vraća bool koji kaže je li viewer aktivan
     """
     Inicijalizira viewer. Vraća True ako je prozor uspješno pokrenut, False ako je viewer onemogućen
@@ -75,16 +75,18 @@ def init(width: int | None = None, height: int | None = None, caption="Voice Che
     if screen_height and height is None:
         TILE = min(TILE, max(24, (screen_height - BORDER * 2 - PAD_TOP - PAD_BOTTOM - 55) // 8))
     if display.current_w and width is None:
-        TILE = min(TILE, max(24, (display.current_w - BORDER * 2 - PAD_LEFT - PAD_RIGHT) // 8))
+        TILE = min(TILE, max(24, (display.current_w - 40 - BORDER * 2 - PAD_LEFT - PAD_RIGHT) // 8))
     # izračunaj window size (ploča + border + padovi za oznake)
     board_size = TILE * 8
     w = board_size + BORDER*2 + PAD_LEFT + PAD_RIGHT
+    if width is None and display.current_w:
+        w = min(display.current_w - 40, max(w, 660))
     h = board_size + BORDER*2 + PAD_TOP + PAD_BOTTOM
     if width and height:
         w, h = width, height
-    _screen = pygame.display.set_mode((w, h))
+    _screen = pygame.display.set_mode((w, h), flags=pygame.HIDDEN if hidden else 0)
     pygame.display.set_caption(caption)
-    _info_font = pygame.font.SysFont(None, 24)
+    _info_font = pygame.font.SysFont("DejaVu Sans", 20)
     _enabled = True
     return True
 
@@ -194,13 +196,13 @@ def render(board: chess.Board):
     board_size = TILE * 8
 
     # Početne koordinate (gornji lijevi kut polja a8)
-    origin_x = BORDER + PAD_LEFT
+    origin_x = (_screen.get_width() - board_size) // 2
     origin_y = BORDER + PAD_TOP
 
     # Pozadina oko ploče
-    footer_lines = sum(len(wrapped_lines(text, _info_font, _screen.get_width() - origin_x * 2))
+    footer_lines = sum(len(wrapped_lines(text, _info_font, _screen.get_width() - 48))
                        for text in (_heading, _speech_message, _status_message))
-    required_height = origin_y + board_size + 25 + footer_lines * 20 + 76
+    required_height = origin_y + board_size + 25 + footer_lines * 26 + 100
     if required_height > _screen.get_height():
         pygame.display.set_mode((_screen.get_width(), required_height))
     _screen.fill((230, 230, 230))
@@ -240,7 +242,7 @@ def render(board: chess.Board):
     if _physical_pieces is not None:
         def physical_pixel(point):
             if point.x2 < 4:
-                x = 8 + point.x2 * 8
+                x = origin_x - 40 + point.x2 * 8
             elif point.x2 > 18:
                 x = origin_x + board_size + 8 + (point.x2 - 18) * 8
             else:
@@ -259,7 +261,7 @@ def render(board: chess.Board):
                 image = pygame.transform.smoothscale(get_piece_image(piece), (15, 25))
                 pygame.draw.rect(_screen, (195, 195, 195), (center[0]-8, center[1]-14, 16, 28), 1)
                 _screen.blit(image, image.get_rect(center=center))
-        for label, x in (("W", 14), ("B", _screen.get_width() - 29)):
+        for label, x in (("W", origin_x - 36), ("B", origin_x + board_size + 24)):
             _screen.blit(_info_font.render(label, True, (30, 30, 30)), (x, 12))
         operation = _uncertain_operation or _active_operation
         if operation:
@@ -297,11 +299,11 @@ def render(board: chess.Board):
         _screen.blit(t, rect_r)
 
     y = origin_y + board_size + 25
-    available_width = _screen.get_width() - origin_x * 2
+    available_width = _screen.get_width() - 48
     if _heading:
         for line in wrapped_lines(_heading, _info_font, available_width):
-            _screen.blit(_info_font.render(line, True, (10, 10, 10)), (origin_x, y))
-            y += 20
+            _screen.blit(_info_font.render(line, True, (10, 10, 10)), (24, y))
+            y += 26
 
     # Speech and movement status occupy separate wrapped blocks.
     for message, color in (
@@ -309,16 +311,22 @@ def render(board: chess.Board):
         (_status_message or f"Turn: {'White' if board.turn == chess.WHITE else 'Black'}", (30, 30, 30)),
     ):
         for line in wrapped_lines(message, _info_font, available_width):
-            _screen.blit(_info_font.render(line, True, color), (origin_x, y))
-            y += 20
+            _screen.blit(_info_font.render(line, True, color), (24, y))
+            y += 26
         y += 6
 
     _hitboxes.clear()
-    x = origin_x
-    button_y = max(y + 20, _screen.get_height() - 52)
+    x = 24
+    button_y = max(y + 24, _screen.get_height() - 72)
     for label, action in _buttons:
         surface = _info_font.render(label, True, (250, 250, 250))
-        rect = pygame.Rect(x, button_y, surface.get_width() + 22, 32)
+        rect = pygame.Rect(x, button_y, surface.get_width() + 32, 54)
+        if rect.right > _screen.get_width() - 24 and x != 24:
+            x = 24
+            button_y += 64
+            rect.topleft = (x, button_y)
+        if rect.bottom + 16 > _screen.get_height():
+            pygame.display.set_mode((_screen.get_width(), rect.bottom + 16))
         pygame.draw.rect(_screen, (48, 62, 54), rect, border_radius=5)
         _screen.blit(surface, surface.get_rect(center=rect.center))
         _hitboxes.append((rect, action))
@@ -341,3 +349,27 @@ def close():
     set_status("")
     set_speech("")
     set_physical()
+
+
+def preview_png(board, pieces, *, start):
+    """Render the existing physical board view for a Tk setup preview."""
+    import io
+    import pygame
+
+    configure(tile=48)
+    try:
+        init(width=480, height=756, hidden=True)
+        set_physical(pieces)
+        set_controls()
+        set_status("")
+        render(board)
+        x = BORDER + PAD_LEFT + (start.x2 - 3) * TILE / 2
+        y = BORDER + PAD_TOP + (15 - start.y2) * TILE / 2
+        pygame.draw.line(_screen, (20, 100, 210), (x - 12, y), (x + 12, y), 4)
+        pygame.draw.line(_screen, (20, 100, 210), (x, y - 12), (x, y + 12), 4)
+        image = _screen.subsurface((0, 0, _screen.get_width(), BORDER + PAD_TOP + TILE * 8 + 27))
+        output = io.BytesIO()
+        pygame.image.save(image, output, "preview.png")
+        return output.getvalue()
+    finally:
+        close()

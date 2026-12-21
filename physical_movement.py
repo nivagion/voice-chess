@@ -86,6 +86,13 @@ class GraveyardManager:
     def occupied_points(self, color: chess.Color) -> tuple[Point, ...]:
         return tuple(point for point, piece in self._occupied[color].items() if piece is not None)
 
+    def load_confirmed(self, pieces):
+        self.reset()
+        for point, piece in pieces.items():
+            if point not in self._occupied[piece.color]:
+                raise ValueError("Piece is in the wrong graveyard")
+            self._occupied[piece.color][point] = piece
+
     def pieces(self):
         return {point: piece for slots in self._occupied.values()
                 for point, piece in slots.items() if piece is not None}
@@ -376,6 +383,8 @@ class PhysicalMoveCoordinator:
             board_square_center(chess.square_name(square)): piece
             for square, piece in board.piece_map().items()
         }
+        self.initial_pieces.update(self.graveyard.pieces())
+        self.initial_graveyard = self.graveyard.pieces().copy()
         self.pieces = self.initial_pieces.copy()
 
     def _run_hardware(self, action, pump) -> None:
@@ -512,7 +521,7 @@ class PhysicalMoveCoordinator:
                 self.graveyard.update_slot(target, self.pieces[target])
                 self.active_operation = None
                 refresh()
-            if self.pieces != self.initial_pieces or any(self.graveyard.occupied_points(color) for color in chess.COLORS):
+            if self.pieces != self.initial_pieces or self.graveyard.pieces() != self.initial_graveyard:
                 raise RuntimeError("Restored positions do not match the starting layout")
             status("Vraćanje nosača na sjecište d4/e4/d5/e5.")
             self._run_hardware(lambda: self.executor.move_empty(START_POSITION), pump)

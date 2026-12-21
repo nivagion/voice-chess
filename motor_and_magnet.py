@@ -18,6 +18,7 @@ from physical_config import (
 )
 from physical_hardware import force_gpio_output_low_with_pinctrl
 from run_hardware_program import run_entrypoint
+from touch_ui import configure_touch, size_window
 from voice_chess_settings import Settings, choose_keyboard, has_calibration_keys
 
 
@@ -113,6 +114,8 @@ def main():
     args = parser.parse_args()
     fake = os.getenv("VOICE_CHESS_FAKE_HARDWARE") == "1"
     root = tk.Tk()
+    configure_touch(root)
+    size_window(root, height=540)
     root.title("Kalibracija magneta")
     root.withdraw()
     path = args.keyboard or choose_keyboard(root, Settings())
@@ -136,11 +139,11 @@ def main():
     def refresh():
         direction = state["direction"]
         magnet_status = "uključen" if state["magnet"] else "isključen"
-        status.set(f"{direction}   ·   Magnet {magnet_status}")
+        status.set(f"Magnet: {magnet_status}")
         if stop.is_set():
             root.quit()
         else:
-            root.after(40, refresh)
+            root.after(15, refresh)
 
     try:
         try:
@@ -158,12 +161,17 @@ def main():
         if fake:
             ttk.Label(frame, text="Simulacija").pack(anchor="w")
         ttk.Label(frame, justify="left", text=(
-            "Drži ↑  RA + A     ↓  LA + D     →  LA + A     ←  RA + D\n"
-            "M mijenja stanje magneta. Q ili Ctrl+C završava kalibraciju.\n"
-            "Tipke odabranog uređaja aktivne su i izvan ovog prozora."
-        )).pack(anchor="w", pady=10)
-        ttk.Label(frame, textvariable=status).pack(anchor="w", pady=(0, 10))
-        ttk.Button(frame, text="Završi kalibraciju", command=stop.set).pack(anchor="w")
+            "Strelice — pomakni nosač\n"
+            "M — uključi ili isključi magnet"
+        ), wraplength=540).pack(anchor="w", pady=18)
+        ttk.Label(frame, textvariable=status, font=("Sans", 22)).pack(anchor="w", pady=18)
+        ttk.Button(frame, text="Završi kalibraciju", command=stop.set).pack(fill="x", pady=12)
+        ttk.Button(frame, text="Kako radi?", command=lambda: messagebox.showinfo(
+            "Kako radi?", "Drži strelicu za pomak nosača. M mijenja stanje magneta. "
+            "Tipke odabranog uređaja rade i izvan ovog prozora. "
+            "Q ili Ctrl+C završava kalibraciju. Prioritet je gore, dolje, desno, lijevo. "
+            "Smjerovi su gore RA+A, dolje LA+D, desno LA+A, lijevo RA+D.",
+            parent=root)).pack(fill="x", pady=8)
         root.protocol("WM_DELETE_WINDOW", stop.set)
         root.bind("<Control-c>", lambda _event: stop.set())
 
